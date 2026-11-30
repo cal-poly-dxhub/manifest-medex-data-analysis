@@ -39,7 +39,7 @@ This repository is an implementation prototype. It does not establish HL7 profil
 | Routing | [Amazon EventBridge](https://aws.amazon.com/eventbridge/) | Routes new objects by format prefix |
 | Buffering | [Amazon SQS](https://aws.amazon.com/sqs/) | Isolated processing queues and dead-letter queues |
 | Ingestion compute | [Amazon ECS on AWS Fargate](https://aws.amazon.com/fargate/) | ARM64 queue workers for HL7 and CCDA, scaled on queue backlog |
-| Message intake (optional) | Application Load Balancer (internal), ECS on Fargate, AWS Secrets Manager | Prism-compatible HTTPS intake API with one API-key sender |
+| Message intake (optional) | FastAPI on Uvicorn, Application Load Balancer (internal), ECS on Fargate, AWS Secrets Manager | Prism-compatible HTTPS intake API with per-sender API keys |
 | Compute | [AWS Lambda](https://aws.amazon.com/lambda/) | Python 3.14 ARM64 explorer API, reports, and reingestion |
 | Image build | [AWS CodeBuild](https://aws.amazon.com/codebuild/), Amazon ECR | Builds the worker image during `deploy.sh`; no local Docker needed |
 | Web and API | React, Vite, TypeScript, CloudFront, HTTP API | Same-origin clinical-message explorer and API proxy |
@@ -77,9 +77,9 @@ Runtime dependencies are hash-pinned in `lambda-requirements.txt`. CDK dependenc
 ├── worker/
 │   ├── worker.py                  # SQS polling supervisor with graceful SIGTERM shutdown
 │   ├── Dockerfile                 # ARM64 worker image (built by CodeBuild)
-│   └── requirements.txt           # Exact worker-only dependencies (boto3)
+│   └── requirements.txt           # Exact image-only dependencies (boto3; FastAPI and Uvicorn for intake)
 ├── intake/
-│   └── server.py                  # Optional Prism-compatible intake API (auth, validation, S3 writes)
+│   └── server.py                  # Optional Prism-compatible intake API (FastAPI app: auth, validation, S3 writes)
 ├── infra/worker-image-build.yaml  # ECR repository + CodeBuild project, deployed by deploy.sh
 ├── web/                           # React/Vite/TypeScript authenticated explorer
 │   ├── src/                       # OIDC, API client, query, and UI source

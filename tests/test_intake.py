@@ -1,15 +1,19 @@
+import asyncio
 import base64
 import gzip
 import http.client
 import json
+import socket
 import threading
+import time
 from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from http import HTTPStatus
-from http.server import ThreadingHTTPServer
 from typing import Any
 
 import pytest
+import uvicorn
 from intake import server
 from intake.server import IntakeError, IntakeSettings
 
@@ -312,19 +316,35 @@ def test_store_archives_then_writes_sidecar_then_message_with_version_link() -> 
 # ---- HTTP behavior (real server on loopback) --------------------------------------------
 
 
+@contextmanager
+def _uvicorn(s3: FakeS3, budget_bytes: int = 64 * 1024 * 1024) -> Iterator[int]:
+    """Run the real FastAPI app on Uvicorn, bound to loopback, for the duration of a test."""
+    app = server.create_app(_settings(), s3, server.ByteBudget(budget_bytes))
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.bind(("127.0.0.1", 0))
+    config = uvicorn.Config(app, access_log=False, log_config=None, lifespan="off")
+    uvicorn_server = uvicorn.Server(config)
+    thread = threading.Thread(target=uvicorn_server.run, kwargs={"sockets": [sock]}, daemon=True)
+    thread.start()
+    deadline = time.monotonic() + 10
+    while not uvicorn_server.started:
+        if time.monotonic() > deadline:
+            msg = "uvicorn did not start"
+            raise RuntimeError(msg)
+        time.sleep(0.01)
+    try:
+        yield sock.getsockname()[1]
+    finally:
+        uvicorn_server.should_exit = True
+        thread.join(timeout=10)
+        sock.close()
+
+
 @pytest.fixture
 def running() -> Iterator[tuple[int, FakeS3, list[IntakeSettings]]]:
     s3 = FakeS3()
-    settings = [_settings()]
-    handler = server.make_handler(settings[0], s3, server.ByteBudget(64 * 1024 * 1024))
-    httpd = ThreadingHTTPServer(("127.0.0.1", 0), handler)
-    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
-    thread.start()
-    try:
-        yield httpd.server_address[1], s3, settings
-    finally:
-        httpd.shutdown()
-        httpd.server_close()
+    with _uvicorn(s3) as port:
+        yield port, s3, [_settings()]
 
 
 def _request(
@@ -451,22 +471,14 @@ def test_health_is_open_but_status_requires_auth(running: Any) -> None:
 
 def test_storage_failure_returns_retryable_503() -> None:
     s3 = FakeS3(fail=True)
-    httpd = ThreadingHTTPServer(
-        ("127.0.0.1", 0), server.make_handler(_settings(), s3, server.ByteBudget(64 * 1024 * 1024))
-    )
-    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
-    thread.start()
-    try:
+    with _uvicorn(s3) as port:
         status, headers, _ = _request(
-            httpd.server_address[1],
+            port,
             "POST",
             "/prism/ods/clinical-message",
             json.dumps(_envelope()).encode(),
             {"Authorization": _token("ApiKey")},
         )
-    finally:
-        httpd.shutdown()
-        httpd.server_close()
     assert status == 503
     assert headers["retry-after"] == "5"
 
@@ -531,13 +543,175 @@ def test_ccda_limit_is_separate_from_hl7_limit() -> None:
 
 
 def test_byte_budget_queues_large_requests_and_times_out() -> None:
-    budget = server.ByteBudget(100)
-    assert budget.acquire(80, timeout=0.01)
-    assert not budget.acquire(30, timeout=0.05)  # would exceed the budget
-    released = threading.Timer(0.05, budget.release, args=(80,))
-    released.start()
-    assert budget.acquire(30, timeout=2)  # granted once the first request finishes
-    budget.release(30)
-    assert budget.acquire(500, timeout=0.01)  # oversized request runs alone
-    budget.release(500)
-    assert budget.acquire(100, timeout=0.01)
+    async def scenario() -> None:
+        budget = server.ByteBudget(100)
+        assert await budget.acquire(80, timeout=0.01)
+        assert not await budget.acquire(30, timeout=0.05)  # would exceed the budget
+
+        async def release_later() -> None:
+            await asyncio.sleep(0.05)
+            await budget.release(80)
+
+        releaser = asyncio.create_task(release_later())
+        assert await budget.acquire(30, timeout=2)  # granted once the first request finishes
+        await releaser
+        await budget.release(30)
+        assert await budget.acquire(500, timeout=0.01)  # oversized request runs alone
+        await budget.release(500)
+        assert await budget.acquire(100, timeout=0.01)
+
+    asyncio.run(scenario())
+
+
+# ---- FastAPI / Uvicorn specifics ---------------------------------------------------------
+
+
+@pytest.mark.parametrize("path", ["/docs", "/redoc", "/openapi.json", "/docs/oauth2-redirect"])
+def test_interactive_docs_and_schema_are_not_published(running: Any, path: str) -> None:
+    port, _, _ = running
+    status, _, payload = _request(port, "GET", path)
+    assert status == 404
+    assert payload["importStatus"]["status"] == "FAILED"
+
+
+def test_wrong_method_gets_the_standard_error_body(running: Any) -> None:
+    port, s3, _ = running
+    status, headers, payload = _request(port, "GET", "/prism/ods/clinical-message")
+    assert status == 405
+    assert payload["importStatus"]["message"] == "Not allowed"
+    assert headers["content-type"] == "application/json"
+    assert s3.puts == []
+
+
+def test_unauthenticated_large_request_is_refused_before_the_body_is_read(running: Any) -> None:
+    port, s3, _ = running
+    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+    connection.putrequest("POST", "/prism/ods/clinical-message")
+    connection.putheader("Content-Length", str(100 * 1024 * 1024))
+    connection.endheaders()  # headers only: the 100 MB body is never sent
+    started = time.monotonic()
+    response = connection.getresponse()
+    assert response.status == 401
+    assert response.getheader("WWW-Authenticate") == server.REALM
+    assert response.getheader("Connection") == "close"
+    assert time.monotonic() - started < 5
+    connection.close()
+    assert s3.puts == []
+
+
+def test_kept_alive_connection_serves_several_requests(running: Any) -> None:
+    port, s3, _ = running
+    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+    for _ in range(3):
+        connection.request(
+            "POST",
+            "/prism/ods/clinical-message",
+            body=json.dumps(_envelope()).encode(),
+            headers={"Authorization": _token("ApiKey")},
+        )
+        response = connection.getresponse()
+        assert response.status == 200
+        response.read()
+    connection.close()
+    assert len(s3.puts) == 9
+
+
+class _StubRequest:
+    def __init__(self, *chunks: bytes) -> None:
+        self._chunks = chunks
+
+    async def stream(self) -> Any:
+        for chunk in self._chunks:
+            yield chunk
+
+
+@pytest.mark.parametrize(
+    ("chunks", "declared", "message"),
+    [((b"abc", b"def"), 4, "longer"), ((b"ab",), 5, "shorter")],
+)
+def test_body_must_match_content_length(
+    chunks: tuple[bytes, ...], declared: int, message: str
+) -> None:
+    with pytest.raises(IntakeError) as raised:
+        asyncio.run(server._read_body(_StubRequest(*chunks), declared))  # type: ignore[arg-type]
+    assert raised.value.status == HTTPStatus.BAD_REQUEST
+    assert message in raised.value.message
+    assert asyncio.run(server._read_body(_StubRequest(b"ab", b"c"), 3)) == b"abc"  # type: ignore[arg-type]
+
+
+def test_waiting_for_memory_does_not_block_other_requests() -> None:
+    class SlowS3(FakeS3):
+        def put_object(self, **kwargs: Any) -> dict[str, Any]:
+            time.sleep(0.5)
+            return super().put_object(**kwargs)
+
+    s3 = SlowS3()
+    body = json.dumps(_envelope()).encode()
+    # A budget that fits only one request at a time: the second must queue, not fail.
+    with _uvicorn(s3, budget_bytes=len(body) * 3) as port:
+        results: list[int] = []
+
+        def post() -> None:
+            results.append(
+                _request(
+                    port,
+                    "POST",
+                    "/prism/ods/clinical-message",
+                    body,
+                    {"Authorization": _token("ApiKey")},
+                )[0]
+            )
+
+        workers = [threading.Thread(target=post) for _ in range(2)]
+        for worker in workers:
+            worker.start()
+        time.sleep(0.2)
+        # While both POSTs are in flight (one storing, one queued), the event loop still
+        # answers health checks promptly.
+        started = time.monotonic()
+        assert _request(port, "GET", "/healthz")[0] == 200
+        assert time.monotonic() - started < 0.4
+        for worker in workers:
+            worker.join(timeout=10)
+    assert results == [200, 200]
+    assert len(s3.puts) == 6
+
+
+def test_unexpected_error_returns_500_without_logging_its_message(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    def explode(*_args: Any, **_kwargs: Any) -> Any:
+        msg = "sensitive-detail-VER-0001"
+        raise ValueError(msg)
+
+    monkeypatch.setattr(server, "parse_request", explode)
+    s3 = FakeS3()
+    with caplog.at_level("INFO"), _uvicorn(s3) as port:
+        status, _, payload = _request(
+            port,
+            "POST",
+            "/prism/ods/clinical-message",
+            json.dumps(_envelope()).encode(),
+            {"Authorization": _token("ApiKey")},
+        )
+    assert status == 500
+    assert payload["importStatus"]["message"] == "Internal error"
+    assert "sensitive-detail" not in caplog.text
+    assert '"errorType":"ValueError"' in caplog.text
+    assert s3.puts == []
+
+
+def test_logs_never_contain_request_content(caplog: pytest.LogCaptureFixture) -> None:
+    s3 = FakeS3()
+    with caplog.at_level("INFO"), _uvicorn(s3) as port:
+        _request(
+            port,
+            "POST",
+            "/prism/ods/clinical-message",
+            json.dumps(_envelope()).encode(),
+            {"Authorization": _token("ApiKey")},
+        )
+        _request(port, "POST", "/prism/ods/clinical-message", b"{}", {})
+    assert '"event":"intake_accepted"' in caplog.text
+    for sensitive in ("12345", "MPI-1", "MSG-1", "DOE", SECRET, "ARR_CA_ARMC_H", "/prism/ods"):
+        assert sensitive not in caplog.text

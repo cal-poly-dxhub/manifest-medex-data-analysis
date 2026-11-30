@@ -5,3 +5,18 @@ python-dateutil==2.9.0.post0
 s3transfer==0.19.3
 six==1.17.0
 urllib3==2.8.0
+# Intake API (FastAPI on Uvicorn), resolved for Python 3.12 / linux aarch64.
+annotated-doc==0.0.7
+annotated-types==0.8.0
+anyio==4.16.0
+click==8.5.1
+fastapi==0.165.0
+h11==0.16.0
+idna==3.20
+opentelemetry-api==1.45.2
+pydantic==2.13.4
+pydantic-core==2.46.4
+starlette==1.10.0
+typing-extensions==4.16.0
+typing-inspection==0.4.2
+uvicorn==0.54.0

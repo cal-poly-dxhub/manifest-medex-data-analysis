@@ -12,6 +12,10 @@ more base64-encoded HL7 v2 / CCDA ``contents``. For each request this service:
    carries the sidecar's version id, so the worker merges exactly that envelope;
 5. answers 200 with Prism's ``importStatus`` only after S3 confirmed every write.
 
+HTTP layer: FastAPI on Uvicorn (``create_app``). The validation and storage functions below
+it are framework-independent and run in a worker thread so large payloads never block the
+event loop.
+
 Network exposure: the service listens on all interfaces *inside its task*. The task has no
 public IP and its security group admits only the internal load balancer, which itself admits
 only the configured sender networks over HTTPS. Logs never contain request bodies, envelope
@@ -24,6 +28,7 @@ upgrade. Without a configured key the service rejects every request (fail closed
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import binascii
 import gzip
@@ -33,17 +38,19 @@ import json
 import logging
 import os
 import re
-import signal
 import sys
-import threading
 import time
 import uuid
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from http import HTTPStatus
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Protocol
+
+from fastapi import FastAPI, Request, Response
+from starlette.concurrency import run_in_threadpool
+from starlette.exceptions import HTTPException as StarletteHTTPException
+from starlette.requests import ClientDisconnect
 
 LOGGER = logging.getLogger("clinical_message_intake")
 INTAKE_PATHS = frozenset({"/prism/ods/clinical-message", "/clinical-message"})
@@ -95,29 +102,28 @@ class ByteBudget:
     """Bound the total request bytes held in memory across concurrent requests.
 
     A count of requests is not enough when sizes range from kilobytes to 150 MB: a few
-    large CCDs at once must queue instead of exhausting the task's memory.
+    large CCDs at once must queue instead of exhausting the task's memory. Used from the
+    event loop, so waiting never blocks other requests.
     """
 
     def __init__(self, capacity: int) -> None:
         self.capacity = capacity
         self._available = capacity
-        self._condition = threading.Condition()
+        self._condition = asyncio.Condition()
 
-    def acquire(self, amount: int, timeout: float) -> bool:
+    async def acquire(self, amount: int, timeout: float) -> bool:
         # A request bigger than the whole budget still runs, but only on its own.
         amount = min(amount, self.capacity)
-        deadline = time.monotonic() + timeout
-        with self._condition:
-            while self._available < amount:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    return False
-                self._condition.wait(remaining)
-            self._available -= amount
-            return True
+        try:
+            async with asyncio.timeout(timeout), self._condition:
+                await self._condition.wait_for(lambda: self._available >= amount)
+                self._available -= amount
+                return True
+        except TimeoutError:
+            return False
 
-    def release(self, amount: int) -> None:
-        with self._condition:
+    async def release(self, amount: int) -> None:
+        async with self._condition:
             self._available = min(self.capacity, self._available + min(amount, self.capacity))
             self._condition.notify_all()
 
@@ -331,133 +337,146 @@ def _response_body(status: str, message: str, *, index: int = 0, request_id: str
     return json.dumps(payload, separators=(",", ":")).encode()
 
 
-def make_handler(settings: IntakeSettings, s3: S3Writer, budget: ByteBudget) -> type:
-    class IntakeHandler(BaseHTTPRequestHandler):
-        server_version = "ClinicalMessageIntake"
-        sys_version = ""
-        protocol_version = "HTTP/1.1"
+def _json(status: HTTPStatus, body: bytes, *, headers: dict[str, str] | None = None) -> Response:
+    return Response(
+        content=body,
+        status_code=int(status),
+        media_type="application/json",
+        headers={"Cache-Control": "no-store", **(headers or {})},
+    )
 
-        def log_message(self, *_args: Any) -> None:
-            # The default access log would print paths and client details; use _log instead.
-            return
 
-        def _send(
-            self, status: HTTPStatus, body: bytes, *, extra: dict[str, str] | None = None
-        ) -> None:
-            self.send_response(status)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(body)))
-            self.send_header("Cache-Control", "no-store")
-            for name, value in (extra or {}).items():
-                self.send_header(name, value)
-            self.end_headers()
-            self.wfile.write(body)
+def _reject(status: HTTPStatus, message: str, *, close: bool = False) -> Response:
+    headers = {"WWW-Authenticate": REALM} if status == HTTPStatus.UNAUTHORIZED else {}
+    if close:
+        # The body was not read; close so leftover bytes cannot be parsed as a request.
+        headers["Connection"] = "close"
+    return _json(status, _response_body("FAILED", message), headers=headers)
 
-        def _reject(self, status: HTTPStatus, message: str, *, close: bool = False) -> None:
-            extra = {"WWW-Authenticate": REALM} if status == HTTPStatus.UNAUTHORIZED else {}
-            if close:
-                # The body was not read; close so leftover bytes cannot be parsed as a request.
-                self.close_connection = True
-                extra["Connection"] = "close"
-            self._send(status, _response_body("FAILED", message), extra=extra)
 
-        def do_GET(self) -> None:
-            path = self.path.split("?", 1)[0]
-            if path == HEALTH_PATH:
-                # Load-balancer health check: unauthenticated, reveals nothing.
-                self._send(HTTPStatus.OK, b'{"status":"ok"}')
-                return
-            if path in STATUS_PATHS:
-                if authenticate(self.headers.get("Authorization"), settings) is None:
-                    self._reject(HTTPStatus.UNAUTHORIZED, "Authentication required")
-                    return
-                self._send(HTTPStatus.OK, b'{"status":"ok"}')
-                return
-            self._reject(HTTPStatus.NOT_FOUND, "Not found")
+async def _read_body(request: Request, length: int) -> bytes:
+    """Read exactly the declared body, never more than ``length`` bytes into memory."""
+    chunks: list[bytes] = []
+    total = 0
+    async for chunk in request.stream():
+        total += len(chunk)
+        if total > length:
+            raise IntakeError(HTTPStatus.BAD_REQUEST, "Request body is longer than Content-Length")
+        chunks.append(chunk)
+    if total != length:
+        raise IntakeError(HTTPStatus.BAD_REQUEST, "Request body is shorter than Content-Length")
+    return b"".join(chunks)
 
-        def do_POST(self) -> None:
-            started = time.monotonic()
-            path = self.path.split("?", 1)[0]
-            if path not in INTAKE_PATHS:
-                self._reject(HTTPStatus.NOT_FOUND, "Not found", close=True)
-                return
-            # Authenticate before reading the body, so unauthenticated callers cannot make
-            # the service buffer large payloads.
-            sender = authenticate(self.headers.get("Authorization"), settings)
-            if sender is None:
-                _log("intake_rejected", status=401, reason="authentication")
-                self._reject(HTTPStatus.UNAUTHORIZED, "Authentication required", close=True)
-                return
-            length_header = self.headers.get("Content-Length")
-            if length_header is None or not length_header.isdigit():
-                self._reject(HTTPStatus.LENGTH_REQUIRED, "Content-Length is required", close=True)
-                return
-            length = int(length_header)
-            if length > settings.max_request_bytes:
-                _log("intake_rejected", status=413, bytes=length, sender=sender)
-                self._reject(
-                    HTTPStatus.REQUEST_ENTITY_TOO_LARGE, "Request is too large", close=True
-                )
-                return
-            # Parsing, decoding, and archiving hold about three copies of the body at once.
-            reserved = length * 3
-            if not budget.acquire(reserved, timeout=30):
-                self._reject(HTTPStatus.SERVICE_UNAVAILABLE, "Busy, retry later", close=True)
-                return
-            try:
-                self._handle_message(sender, length, started)
-            finally:
-                budget.release(reserved)
 
-        def _handle_message(self, sender: str, length: int, started: float) -> None:
-            body = self.rfile.read(length)
-            received_at = datetime.now(UTC)
-            request_id = str(uuid.uuid4())
-            try:
-                message = parse_request(
-                    body, settings=settings, received_at=received_at, sender=sender
-                )
-            except IntakeError as error:
-                _log("intake_rejected", status=int(error.status), bytes=length, sender=sender)
-                self._reject(error.status, error.message)
-                return
-            try:
-                store(
-                    s3,
-                    body,
-                    message,
-                    settings=settings,
-                    received_at=received_at,
-                    request_id=request_id,
-                    sender=sender,
-                )
-            except Exception as error:
-                # Storage failures are retryable by the sender; nothing was acknowledged.
-                _log(
-                    "intake_store_failed",
-                    errorType=type(error).__name__,
-                    messageRef=message.message_ref,
-                )
-                self._send(
-                    HTTPStatus.SERVICE_UNAVAILABLE,
-                    _response_body("FAILED", "Temporarily unable to store the message"),
-                    extra={"Retry-After": "5"},
-                )
-                return
-            _log(
-                "intake_accepted",
-                bytes=length,
-                durationMs=int((time.monotonic() - started) * 1000),
-                messageRef=message.message_ref,
+def create_app(settings: IntakeSettings, s3: S3Writer, budget: ByteBudget) -> FastAPI:
+    """Build the intake API. Interactive docs and the OpenAPI schema are not published."""
+    app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
+
+    @app.exception_handler(StarletteHTTPException)
+    async def http_error(_request: Request, error: StarletteHTTPException) -> Response:
+        # Unknown paths and methods get the same importStatus shape as every other error.
+        message = "Not found" if error.status_code == HTTPStatus.NOT_FOUND else "Not allowed"
+        return _reject(HTTPStatus(error.status_code), message, close=True)
+
+    async def health() -> Response:
+        # Load-balancer health check: unauthenticated, reveals nothing.
+        return _json(HTTPStatus.OK, b'{"status":"ok"}')
+
+    async def status(request: Request) -> Response:
+        if authenticate(request.headers.get("authorization"), settings) is None:
+            return _reject(HTTPStatus.UNAUTHORIZED, "Authentication required")
+        return _json(HTTPStatus.OK, b'{"status":"ok"}')
+
+    async def clinical_message(request: Request) -> Response:
+        started = time.monotonic()
+        # Authenticate before reading the body, so unauthenticated callers cannot make the
+        # service buffer large payloads.
+        sender = authenticate(request.headers.get("authorization"), settings)
+        if sender is None:
+            _log("intake_rejected", status=401, reason="authentication")
+            return _reject(HTTPStatus.UNAUTHORIZED, "Authentication required", close=True)
+        length_header = request.headers.get("content-length")
+        if length_header is None or not length_header.isdigit():
+            return _reject(HTTPStatus.LENGTH_REQUIRED, "Content-Length is required", close=True)
+        length = int(length_header)
+        if length > settings.max_request_bytes:
+            _log("intake_rejected", status=413, bytes=length, sender=sender)
+            return _reject(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, "Request is too large", close=True)
+        # Parsing, decoding, and archiving hold about three copies of the body at once.
+        reserved = length * 3
+        if not await budget.acquire(reserved, timeout=30):
+            return _reject(HTTPStatus.SERVICE_UNAVAILABLE, "Busy, retry later", close=True)
+        try:
+            return await _handle_message(request, sender, length, started)
+        except ClientDisconnect:
+            _log("intake_client_disconnected", bytes=length, sender=sender)
+            return _reject(HTTPStatus.BAD_REQUEST, "Client disconnected", close=True)
+        except Exception as error:  # never let a traceback carry request data
+            _log("intake_failed", errorType=type(error).__name__, sender=sender)
+            return _reject(HTTPStatus.INTERNAL_SERVER_ERROR, "Internal error", close=True)
+        finally:
+            await budget.release(reserved)
+
+    async def _handle_message(
+        request: Request, sender: str, length: int, started: float
+    ) -> Response:
+        try:
+            body = await _read_body(request, length)
+        except IntakeError as error:
+            _log("intake_rejected", status=int(error.status), bytes=length, sender=sender)
+            return _reject(error.status, error.message, close=True)
+        received_at = datetime.now(UTC)
+        request_id = str(uuid.uuid4())
+        try:
+            # Decoding a large payload is CPU work; keep it off the event loop.
+            message = await run_in_threadpool(
+                parse_request, body, settings=settings, received_at=received_at, sender=sender
+            )
+        except IntakeError as error:
+            _log("intake_rejected", status=int(error.status), bytes=length, sender=sender)
+            return _reject(error.status, error.message)
+        try:
+            await run_in_threadpool(
+                store,
+                s3,
+                body,
+                message,
+                settings=settings,
+                received_at=received_at,
+                request_id=request_id,
                 sender=sender,
-                status=200,
             )
-            self._send(
-                HTTPStatus.OK,
-                _response_body("SUCCESS", "", index=message.content_index, request_id=request_id),
+        except Exception as error:  # any storage failure is retryable
+            # Storage failures are retryable by the sender; nothing was acknowledged.
+            _log(
+                "intake_store_failed",
+                errorType=type(error).__name__,
+                messageRef=message.message_ref,
             )
+            return _json(
+                HTTPStatus.SERVICE_UNAVAILABLE,
+                _response_body("FAILED", "Temporarily unable to store the message"),
+                headers={"Retry-After": "5"},
+            )
+        _log(
+            "intake_accepted",
+            bytes=length,
+            durationMs=int((time.monotonic() - started) * 1000),
+            messageRef=message.message_ref,
+            sender=sender,
+            status=200,
+        )
+        return _json(
+            HTTPStatus.OK,
+            _response_body("SUCCESS", "", index=message.content_index, request_id=request_id),
+        )
 
-    return IntakeHandler
+    app.add_api_route(HEALTH_PATH, health, methods=["GET"])
+    for path in sorted(STATUS_PATHS):
+        app.add_api_route(path, status, methods=["GET"])
+    for path in sorted(INTAKE_PATHS):
+        app.add_api_route(path, clinical_message, methods=["POST"])
+    return app
 
 
 def secret_variable(sender_id: str) -> str:
@@ -500,25 +519,31 @@ def main() -> int:
         _log("intake_config_invalid", reason="sender API key not set", senders=missing)
         return 2
     import boto3  # type: ignore[import-not-found]
+    import uvicorn
 
     s3 = boto3.client("s3")
     budget = ByteBudget(int(os.environ.get("MAX_INFLIGHT_BYTES", str(1024 * 1024 * 1024))))
-    # Binding all interfaces is confined to the task's own network namespace: the task has no
-    # public IP and its security group admits only the internal load balancer.
-    bind_address = "0.0.0.0"  # noqa: S104
-    handler = make_handler(settings, s3, budget)
-    server = ThreadingHTTPServer((bind_address, int(os.environ.get("PORT", "8080"))), handler)
-    server.daemon_threads = False
-
-    def stop(_signum: int, _frame: object) -> None:
-        _log("shutdown_requested")
-        threading.Thread(target=server.shutdown, daemon=True).start()
-
-    signal.signal(signal.SIGTERM, stop)
-    signal.signal(signal.SIGINT, stop)
+    app = create_app(settings, s3, budget)
     _log("intake_started", senders=sorted(settings.senders))
-    server.serve_forever()
-    server.server_close()
+    uvicorn.run(
+        app,
+        # Loopback unless the deployment says otherwise. The ECS task sets 0.0.0.0, which is
+        # confined to the task's own network namespace: the task has no public IP and its
+        # security group admits only the internal load balancer.
+        host=os.environ.get("BIND_ADDRESS", "127.0.0.1"),
+        port=int(os.environ.get("PORT", "8080")),
+        # Request lines and paths stay out of the logs; _log records non-sensitive events.
+        access_log=False,
+        server_header=False,
+        proxy_headers=False,
+        # Longer than the load balancer's 300 s idle timeout, so the target never closes a
+        # kept-alive connection first (which the load balancer would report as a 502).
+        timeout_keep_alive=310,
+        # ECS stops the task 60 s after SIGTERM; finish in-flight requests before that.
+        timeout_graceful_shutdown=50,
+        lifespan="off",
+        log_config=None,
+    )
     return 0
 
 

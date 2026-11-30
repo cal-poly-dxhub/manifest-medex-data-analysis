@@ -2495,6 +2495,9 @@ class DataQualityStack(Stack):
             environment={
                 "ARCHIVE_BUCKET": self.intake_archive_bucket.bucket_name,
                 "AWS_REGION": self.region,
+                # All interfaces inside the task only (awsvpc ENI, no public IP; the security
+                # group admits only the load balancer). The server defaults to loopback.
+                "BIND_ADDRESS": "0.0.0.0",  # noqa: S104
                 "INTAKE_SENDER_IDS": ",".join(config.intake_sender_ids),
                 "MAX_CCDA_OBJECT_BYTES": str(config.ccda.max_object_mb * 1024 * 1024),
                 "MAX_HL7_OBJECT_BYTES": str(config.hl7.max_object_mb * 1024 * 1024),
