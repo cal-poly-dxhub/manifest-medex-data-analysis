@@ -31,6 +31,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import binascii
+import functools
 import gzip
 import hashlib
 import hmac
@@ -41,14 +42,15 @@ import re
 import sys
 import time
 import uuid
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from http import HTTPStatus
-from typing import Any, Protocol
+from typing import Any, Protocol, TypeVar
 
+import anyio
+import anyio.to_thread
 from fastapi import FastAPI, Request, Response
-from starlette.concurrency import run_in_threadpool
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.requests import ClientDisconnect
 
@@ -70,6 +72,10 @@ OPTIONAL_DATE_FIELDS = ("sourceLastUpdatedTime",)
 _SAFE_SEGMENT = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
 _WHITESPACE = re.compile(rb"\s+")
 REALM = 'ApiKey realm="clinical-message-intake"'
+# How long a request may wait for a free parse or store thread before it is shed with 503,
+# matching the memory budget's wait.
+THREAD_WAIT_SECONDS = 30.0
+_T = TypeVar("_T")
 
 
 class S3Writer(Protocol):
@@ -96,6 +102,57 @@ class IntakeSettings:
     max_request_bytes: int
     max_hl7_object_bytes: int = MAX_OBJECT_BYTES_DEFAULT
     max_ccda_object_bytes: int = MAX_OBJECT_BYTES_DEFAULT
+    # Threads for validation and decoding (pure Python, holds the GIL): about 3 per vCPU.
+    parse_concurrency: int = 3
+    # Threads for the S3 writes (network waits release the GIL); the S3 connection pool
+    # is sized to match.
+    store_concurrency: int = 16
+    thread_wait_seconds: float = THREAD_WAIT_SECONDS
+
+
+class OverloadedError(Exception):
+    """No worker thread became free within the wait limit; the request is shed with 503."""
+
+
+class ThreadLane:
+    """A dedicated, bounded set of worker threads for one kind of blocking work.
+
+    Separate lanes keep a burst of large decodes from starving the S3 writes (and the other
+    way round). A request waits at most ``wait_seconds`` for a free thread, then is shed.
+    The wait covers only admission: once work has started it always runs to completion,
+    so a request is never reported as failed after its writes succeeded.
+    """
+
+    def __init__(self, threads: int, wait_seconds: float) -> None:
+        self.threads = threads
+        self.wait_seconds = wait_seconds
+        self._admission = anyio.CapacityLimiter(threads)
+        # Admission already bounds concurrency; this limiter only has to never block.
+        self._runner = anyio.CapacityLimiter(threads)
+
+    async def run(self, function: Callable[..., _T], *args: Any, **kwargs: Any) -> _T:
+        try:
+            async with asyncio.timeout(self.wait_seconds):
+                await self._admission.acquire()
+        except TimeoutError:
+            raise OverloadedError from None
+        try:
+            return await anyio.to_thread.run_sync(
+                functools.partial(function, *args, **kwargs), limiter=self._runner
+            )
+        finally:
+            self._admission.release()
+
+
+def s3_client_options(store_concurrency: int) -> dict[str, Any]:
+    """botocore.config.Config options matched to the store lane."""
+    return {
+        # One pooled connection per store thread, so no thread opens and discards its own.
+        "max_pool_connections": store_concurrency,
+        "retries": {"mode": "standard", "max_attempts": 3},
+        "connect_timeout": 5,
+        "read_timeout": 30,
+    }
 
 
 class ByteBudget:
@@ -346,6 +403,15 @@ def _json(status: HTTPStatus, body: bytes, *, headers: dict[str, str] | None = N
     )
 
 
+def _overloaded(lane: str, length: int, sender: str) -> Response:
+    _log("intake_rejected", status=503, reason=f"{lane}_threads_busy", bytes=length, sender=sender)
+    return _json(
+        HTTPStatus.SERVICE_UNAVAILABLE,
+        _response_body("FAILED", "Busy, retry later"),
+        headers={"Retry-After": "5"},
+    )
+
+
 def _reject(status: HTTPStatus, message: str, *, close: bool = False) -> Response:
     headers = {"WWW-Authenticate": REALM} if status == HTTPStatus.UNAUTHORIZED else {}
     if close:
@@ -371,6 +437,8 @@ async def _read_body(request: Request, length: int) -> bytes:
 def create_app(settings: IntakeSettings, s3: S3Writer, budget: ByteBudget) -> FastAPI:
     """Build the intake API. Interactive docs and the OpenAPI schema are not published."""
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
+    parse_lane = ThreadLane(settings.parse_concurrency, settings.thread_wait_seconds)
+    store_lane = ThreadLane(settings.store_concurrency, settings.thread_wait_seconds)
 
     @app.exception_handler(StarletteHTTPException)
     async def http_error(_request: Request, error: StarletteHTTPException) -> Response:
@@ -429,14 +497,16 @@ def create_app(settings: IntakeSettings, s3: S3Writer, budget: ByteBudget) -> Fa
         request_id = str(uuid.uuid4())
         try:
             # Decoding a large payload is CPU work; keep it off the event loop.
-            message = await run_in_threadpool(
+            message = await parse_lane.run(
                 parse_request, body, settings=settings, received_at=received_at, sender=sender
             )
         except IntakeError as error:
             _log("intake_rejected", status=int(error.status), bytes=length, sender=sender)
             return _reject(error.status, error.message)
+        except OverloadedError:
+            return _overloaded("parse", length, sender)
         try:
-            await run_in_threadpool(
+            await store_lane.run(
                 store,
                 s3,
                 body,
@@ -446,6 +516,8 @@ def create_app(settings: IntakeSettings, s3: S3Writer, budget: ByteBudget) -> Fa
                 request_id=request_id,
                 sender=sender,
             )
+        except OverloadedError:
+            return _overloaded("store", length, sender)
         except Exception as error:  # any storage failure is retryable
             # Storage failures are retryable by the sender; nothing was acknowledged.
             _log(
@@ -506,6 +578,8 @@ def settings_from_environment(environ: Mapping[str, str]) -> IntakeSettings:
         max_ccda_object_bytes=int(
             environ.get("MAX_CCDA_OBJECT_BYTES", str(MAX_OBJECT_BYTES_DEFAULT))
         ),
+        parse_concurrency=max(1, int(environ.get("PARSE_CONCURRENCY", "3"))),
+        store_concurrency=max(1, int(environ.get("STORE_CONCURRENCY", "16"))),
     )
 
 
@@ -520,11 +594,17 @@ def main() -> int:
         return 2
     import boto3  # type: ignore[import-not-found]
     import uvicorn
+    from botocore.config import Config  # type: ignore[import-not-found]
 
-    s3 = boto3.client("s3")
+    s3 = boto3.client("s3", config=Config(**s3_client_options(settings.store_concurrency)))
     budget = ByteBudget(int(os.environ.get("MAX_INFLIGHT_BYTES", str(1024 * 1024 * 1024))))
     app = create_app(settings, s3, budget)
-    _log("intake_started", senders=sorted(settings.senders))
+    _log(
+        "intake_started",
+        senders=sorted(settings.senders),
+        parseThreads=settings.parse_concurrency,
+        storeThreads=settings.store_concurrency,
+    )
     uvicorn.run(
         app,
         # Loopback unless the deployment says otherwise. The ECS task sets 0.0.0.0, which is

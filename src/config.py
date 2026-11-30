@@ -246,6 +246,17 @@ class AppConfig(BaseModel):
     # Production ceiling; the service runs at intake_min_tasks and scales out on CPU.
     intake_max_tasks: int = Field(default=15, ge=1, le=20)
     intake_archive_retention_days: int = Field(default=90, ge=1, le=3650)
+    # Worker threads per intake task. Validation/decoding holds the GIL, so it gets about
+    # 3 per vCPU (None = derived from intake_task_cpu); S3 writes are network waits and get
+    # their own, larger lane.
+    intake_parse_threads: int | None = Field(default=None, ge=1, le=32)
+    intake_store_threads: int = Field(default=16, ge=1, le=128)
+
+    @property
+    def effective_intake_parse_threads(self) -> int:
+        if self.intake_parse_threads is not None:
+            return self.intake_parse_threads
+        return max(2, 3 * self.intake_task_cpu // 1024)
 
     @property
     def uses_existing_vpc(self) -> bool:
@@ -493,5 +504,13 @@ class AppConfig(BaseModel):
             intake_max_tasks=_context_int(node.try_get_context("intake_max_tasks"), default=15),
             intake_archive_retention_days=_context_int(
                 node.try_get_context("intake_archive_retention_days"), default=90
+            ),
+            intake_parse_threads=(
+                _context_int(value, default=3)
+                if (value := node.try_get_context("intake_parse_threads")) not in (None, "")
+                else None
+            ),
+            intake_store_threads=_context_int(
+                node.try_get_context("intake_store_threads"), default=16
             ),
         )

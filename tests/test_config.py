@@ -323,3 +323,15 @@ def test_intake_sender_ids_parse_from_list_and_legacy_single_key() -> None:
 def test_invalid_intake_sender_ids_are_rejected(senders: str, message: str) -> None:
     with pytest.raises(ValueError, match=message):
         AppConfig.from_context(App(context={"intake_sender_ids": senders}).node)
+
+
+def test_intake_parse_threads_default_to_three_per_vcpu() -> None:
+    def threads(**context: object) -> tuple[int, int]:
+        config = AppConfig.from_context(App(context=context).node)
+        return config.effective_intake_parse_threads, config.intake_store_threads
+
+    assert threads() == (3, 16)
+    assert threads(intake_task_cpu=2048, intake_task_memory=8192) == (6, 16)
+    assert threads(intake_parse_threads=4, intake_store_threads=32) == (4, 32)
+    with pytest.raises(ValidationError):
+        threads(intake_parse_threads=0)

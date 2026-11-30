@@ -2504,6 +2504,8 @@ class DataQualityStack(Stack):
                 # Total request bytes held in memory at once; extra requests wait, then 503.
                 "MAX_INFLIGHT_BYTES": str(config.intake_task_memory * 1024 * 1024 // 3),
                 "MAX_REQUEST_BYTES": str(config.intake_max_request_mb * 1024 * 1024),
+                "PARSE_CONCURRENCY": str(config.effective_intake_parse_threads),
+                "STORE_CONCURRENCY": str(config.intake_store_threads),
                 "PORT": str(INTAKE_CONTAINER_PORT),
                 "RAW_BUCKET": self.raw_bucket.bucket_name,
             },

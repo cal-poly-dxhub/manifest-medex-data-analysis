@@ -317,7 +317,7 @@ Configuration is supplied through CDK context. Defaults are defined in `cdk.json
 | `hl7_backlog_target` | HL7 visible messages per running task that target tracking aims for | `1000` |
 | `ccda_task_cpu`, `ccda_task_memory` | CCDA worker Fargate task size | `1024`, `8192` |
 | `hl7_max_object_mb`, `ccda_max_object_mb` | Largest raw file each lane accepts (MiB). HL7 is streamed in chunks; CCDA must fit the task memory | `512`, `110` |
-| `enable_intake` and `intake_*` | Optional message intake API (see "Optional: message intake API"); request cap `intake_max_request_mb` | off; `150` MB, 1 vCPU / 4 GB, 2–15 tasks (scales on CPU) |
+| `enable_intake` and `intake_*` | Optional message intake API (see "Optional: message intake API"); request cap `intake_max_request_mb` | off; `150` MB, 1 vCPU / 4 GB, 2–15 tasks (scales on CPU); per task 3 parse threads per vCPU (`intake_parse_threads`) and 16 S3 write threads (`intake_store_threads`) |
 | `ccda_workers`, `ccda_receive_batch_size` | CCDA worker processes per task; messages per receive | `4`, `1` |
 | `ccda_min_tasks`, `ccda_max_tasks` | CCDA service scaling bounds | `2`, `10` |
 | `ccda_backlog_target` | CCDA visible messages per running task | `200` |

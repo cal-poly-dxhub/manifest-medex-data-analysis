@@ -1911,6 +1911,7 @@ def test_intake_service_is_private_and_gets_its_key_from_secrets_manager() -> No
     environment = {item["Name"]: item["Value"] for item in container["Environment"]}
     assert environment["INTAKE_SENDER_IDS"] == "rhapsody,health-share"
     assert environment["BIND_ADDRESS"] == "0.0.0.0"  # noqa: S104 - in-task only
+    assert (environment["PARSE_CONCURRENCY"], environment["STORE_CONCURRENCY"]) == ("3", "16")
     assert environment["MAX_REQUEST_BYTES"] == str(150 * 1024 * 1024)
     assert environment["MAX_CCDA_OBJECT_BYTES"] == str(110 * 1024 * 1024)
     assert environment["MAX_HL7_OBJECT_BYTES"] == str(512 * 1024 * 1024)

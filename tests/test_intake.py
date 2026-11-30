@@ -317,9 +317,9 @@ def test_store_archives_then_writes_sidecar_then_message_with_version_link() -> 
 
 
 @contextmanager
-def _uvicorn(s3: FakeS3, budget_bytes: int = 64 * 1024 * 1024) -> Iterator[int]:
+def _uvicorn(s3: FakeS3, budget_bytes: int = 64 * 1024 * 1024, **settings: Any) -> Iterator[int]:
     """Run the real FastAPI app on Uvicorn, bound to loopback, for the duration of a test."""
-    app = server.create_app(_settings(), s3, server.ByteBudget(budget_bytes))
+    app = server.create_app(_settings(**settings), s3, server.ByteBudget(budget_bytes))
     sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     sock.bind(("127.0.0.1", 0))
     config = uvicorn.Config(app, access_log=False, log_config=None, lifespan="off")
@@ -715,3 +715,121 @@ def test_logs_never_contain_request_content(caplog: pytest.LogCaptureFixture) ->
     assert '"event":"intake_accepted"' in caplog.text
     for sensitive in ("12345", "MPI-1", "MSG-1", "DOE", SECRET, "ARR_CA_ARMC_H", "/prism/ods"):
         assert sensitive not in caplog.text
+
+
+# ---- Dedicated thread lanes ----------------------------------------------------------------
+
+
+def _parallel_posts(port: int, count: int) -> list[tuple[int, dict[str, str]]]:
+    results: list[tuple[int, dict[str, str]]] = []
+    lock = threading.Lock()
+
+    def post() -> None:
+        status, headers, _ = _request(
+            port,
+            "POST",
+            "/prism/ods/clinical-message",
+            json.dumps(_envelope()).encode(),
+            {"Authorization": _token("ApiKey")},
+        )
+        with lock:
+            results.append((status, headers))
+
+    workers = [threading.Thread(target=post) for _ in range(count)]
+    for worker in workers:
+        worker.start()
+    for worker in workers:
+        worker.join(timeout=30)
+    return results
+
+
+def test_parse_lane_never_runs_more_than_its_threads(monkeypatch: pytest.MonkeyPatch) -> None:
+    active = 0
+    peak = 0
+    lock = threading.Lock()
+    real_parse = server.parse_request
+
+    def tracked_parse(*args: Any, **kwargs: Any) -> Any:
+        nonlocal active, peak
+        with lock:
+            active += 1
+            peak = max(peak, active)
+        time.sleep(0.2)
+        with lock:
+            active -= 1
+        return real_parse(*args, **kwargs)
+
+    monkeypatch.setattr(server, "parse_request", tracked_parse)
+    s3 = FakeS3()
+    with _uvicorn(s3, parse_concurrency=2) as port:
+        results = _parallel_posts(port, 6)
+    assert [status for status, _ in results] == [200] * 6  # queued, not rejected
+    assert peak == 2
+    assert len(s3.puts) == 18
+
+
+def test_requests_waiting_too_long_for_a_thread_are_shed_with_503(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    real_parse = server.parse_request
+
+    def slow_parse(*args: Any, **kwargs: Any) -> Any:
+        time.sleep(1.0)
+        return real_parse(*args, **kwargs)
+
+    monkeypatch.setattr(server, "parse_request", slow_parse)
+    s3 = FakeS3()
+    with (
+        caplog.at_level("INFO"),
+        _uvicorn(s3, parse_concurrency=1, thread_wait_seconds=0.2) as port,
+    ):
+        results = _parallel_posts(port, 2)
+    statuses = sorted(status for status, _ in results)
+    assert statuses == [200, 503]
+    shed = next(headers for status, headers in results if status == 503)
+    assert shed["retry-after"] == "5"
+    assert '"reason":"parse_threads_busy"' in caplog.text
+    assert len(s3.puts) == 3  # only the admitted request was stored
+
+
+def test_store_lane_is_separate_and_bounded() -> None:
+    class SlowS3(FakeS3):
+        def put_object(self, **kwargs: Any) -> dict[str, Any]:
+            time.sleep(0.6)
+            return super().put_object(**kwargs)
+
+    s3 = SlowS3()
+    with _uvicorn(s3, store_concurrency=1, thread_wait_seconds=0.2) as port:
+        results = _parallel_posts(port, 2)
+    # Parsing is not blocked by the busy store lane; the second store waits, then is shed.
+    assert sorted(status for status, _ in results) == [200, 503]
+
+
+def test_admission_timeout_never_interrupts_work_that_already_started() -> None:
+    async def scenario() -> str:
+        lane = server.ThreadLane(threads=1, wait_seconds=0.05)
+
+        def slow() -> str:
+            time.sleep(0.3)  # far longer than the admission wait
+            return "done"
+
+        return await lane.run(slow)
+
+    assert asyncio.run(scenario()) == "done"
+
+
+def test_s3_client_options_match_the_store_lane() -> None:
+    options = server.s3_client_options(24)
+    assert options["max_pool_connections"] == 24
+    assert options["retries"] == {"mode": "standard", "max_attempts": 3}
+    assert (options["connect_timeout"], options["read_timeout"]) == (5, 30)
+
+
+def test_thread_settings_come_from_the_environment() -> None:
+    base = {"RAW_BUCKET": "r", "ARCHIVE_BUCKET": "a", "INTAKE_SENDER_IDS": "rhapsody"}
+    defaults = server.settings_from_environment(base)
+    assert (defaults.parse_concurrency, defaults.store_concurrency) == (3, 16)
+    tuned = server.settings_from_environment(
+        {**base, "PARSE_CONCURRENCY": "6", "STORE_CONCURRENCY": "32"}
+    )
+    assert (tuned.parse_concurrency, tuned.store_concurrency) == (6, 32)

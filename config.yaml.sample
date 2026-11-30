@@ -116,3 +116,5 @@ intake_task_memory:                 # default 4096
 intake_min_tasks:                   # default 2
 intake_max_tasks:                   # default 15
 intake_archive_retention_days:      # days to keep archived request bodies, default 90
+intake_parse_threads:               # validation/decode threads per task, default 3 per vCPU
+intake_store_threads:               # S3 write threads per task (and S3 connections), default 16
