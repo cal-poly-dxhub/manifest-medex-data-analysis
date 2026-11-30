@@ -263,7 +263,8 @@ class AppConfig(BaseModel):
     intake_task_cpu: int = 1024
     intake_task_memory: int = 4096
     intake_min_tasks: int = Field(default=2, ge=1, le=20)
-    # Production ceiling; the service runs at intake_min_tasks and scales out on CPU.
+    # Production ceiling; the service runs at intake_min_tasks (work_hours_min_tasks on
+    # weekdays 08:00-17:00) and scales out on CPU.
     intake_max_tasks: int = Field(default=15, ge=1, le=20)
     intake_archive_retention_days: int = Field(default=90, ge=1, le=3650)
     # Worker threads per intake task. Validation/decoding holds the GIL, so it gets about
@@ -423,6 +424,13 @@ class AppConfig(BaseModel):
             raise ValueError(msg)
         if self.intake_min_tasks > self.intake_max_tasks:
             msg = "intake_min_tasks must not exceed intake_max_tasks"
+            raise ValueError(msg)
+        if (
+            self.enable_intake
+            and self.work_hours_min_tasks is not None
+            and not self.intake_min_tasks <= self.work_hours_min_tasks <= self.intake_max_tasks
+        ):
+            msg = "work_hours_min_tasks must be between intake_min_tasks and intake_max_tasks"
             raise ValueError(msg)
         if self.enable_intake:
             if not self.intake_source_cidrs:

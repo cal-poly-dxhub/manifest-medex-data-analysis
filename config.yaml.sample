@@ -92,8 +92,9 @@ ccda_backlog_target:       # default 50
 ccda_cpu_target:           # default 70
 ccda_max_object_mb:        # largest CCDA file in MiB, default 110
 
-# Work-hours scaling: both services keep at least this many tasks on weekdays
-# 08:00-17:00 in work_hours_timezone (otherwise each lane's min_tasks). Default 4;
+# Work-hours scaling: the HL7 and CCDA workers and the intake service (when enabled) keep at
+# least this many tasks on weekdays 08:00-17:00 in work_hours_timezone (otherwise their
+# min_tasks). Default 4;
 # 0 turns it off. Must lie within each lane's min/max.
 work_hours_min_tasks:
 work_hours_timezone:       # IANA name, default America/Los_Angeles

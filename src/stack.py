@@ -2589,6 +2589,22 @@ class DataQualityStack(Stack):
             scale_out_cooldown=Duration.seconds(60),
             scale_in_cooldown=Duration.seconds(300),
         )
+        # Same work-hours minimum as the ingestion workers, so daytime senders never wait
+        # for a CPU scale-out; outside those hours intake_min_tasks applies.
+        if (work_hours_min := self.config.work_hours_min_tasks) is not None:
+            time_zone = TimeZone.of(self.config.work_hours_timezone)
+            scaling.scale_on_schedule(
+                "IntakeWorkHoursStart",
+                schedule=appscaling.Schedule.cron(minute="0", hour="8", week_day="MON-FRI"),
+                min_capacity=work_hours_min,
+                time_zone=time_zone,
+            )
+            scaling.scale_on_schedule(
+                "IntakeWorkHoursEnd",
+                schedule=appscaling.Schedule.cron(minute="0", hour="17", week_day="MON-FRI"),
+                min_capacity=config.intake_min_tasks,
+                time_zone=time_zone,
+            )
 
         self.intake_load_balancer = elbv2.ApplicationLoadBalancer(
             self,

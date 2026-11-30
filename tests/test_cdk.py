@@ -2031,6 +2031,13 @@ def test_intake_scales_between_two_and_fifteen_tasks_on_cpu() -> None:
         if "IntakeService" in json.dumps(t["Properties"]["ResourceId"])
     ]
     assert [(t["MinCapacity"], t["MaxCapacity"]) for t in targets] == [(2, 15)]
+    # Work-hours minimum (default 4) on weekdays, like the ingestion workers.
+    actions = {a["Schedule"]: a for a in targets[0]["ScheduledActions"]}
+    start = actions["cron(0 8 ? * MON-FRI *)"]
+    end = actions["cron(0 17 ? * MON-FRI *)"]
+    assert start["ScalableTargetAction"]["MinCapacity"] == 4
+    assert end["ScalableTargetAction"]["MinCapacity"] == 2
+    assert {start["Timezone"], end["Timezone"]} == {"America/Los_Angeles"}
     policies = [
         p["Properties"]["TargetTrackingScalingPolicyConfiguration"]
         for k, p in template.find_resources("AWS::ApplicationAutoScaling::ScalingPolicy").items()
@@ -2040,6 +2047,27 @@ def test_intake_scales_between_two_and_fifteen_tasks_on_cpu() -> None:
         "ECSServiceAverageCPUUtilization"
     ]
     assert policies[0]["TargetValue"] == 60
+
+
+def test_intake_work_hours_minimum_must_fit_intake_bounds() -> None:
+    with pytest.raises(ValueError, match="between intake_min_tasks and intake_max_tasks"):
+        AppConfig(
+            project_name="manifest-medex-data-quality",
+            environment=DeploymentEnvironment.DEV,
+            enable_intake=True,
+            intake_sender_ids=("rhapsody",),
+            intake_source_cidrs=("10.50.0.0/16",),
+            intake_certificate_arn=_INTAKE_CERT,
+            intake_max_tasks=3,
+        )
+    # Turned off with the workers' setting, the intake service has no scheduled actions.
+    template = _build_intake_stack(work_hours_min_tasks=None)
+    (target,) = [
+        t["Properties"]
+        for t in template.find_resources("AWS::ApplicationAutoScaling::ScalableTarget").values()
+        if "IntakeService" in json.dumps(t["Properties"]["ResourceId"])
+    ]
+    assert "ScheduledActions" not in target
 
 
 def test_intake_stack_passes_cdk_nag() -> None:
