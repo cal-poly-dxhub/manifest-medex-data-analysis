@@ -124,8 +124,7 @@ HL7_LANE_DEFAULTS = IngestionLaneConfig(
     receive_batch_size=10,
     min_tasks=2,
     # 20: safety headroom above the ~4 tasks the busiest hour needs (load-tested to 15).
-    # Throughput beyond ~10 tasks also depends on the OpenSearch indexing OCU cap
-    # (doc/SIZING.md).
+    # Throughput beyond ~10 tasks also depends on the OpenSearch indexing OCU cap.
     max_tasks=20,
     backlog_target=1000,
     # Large HL7 batches are streamed and processed 500 messages at a time, so memory does
@@ -135,7 +134,7 @@ HL7_LANE_DEFAULTS = IngestionLaneConfig(
 CCDA_LANE_DEFAULTS = IngestionLaneConfig(
     task_cpu=1024,
     # 8 GB: MX sends 20-30 MB CCDAs routinely and up to ~100 MB longitudinal CCDAs (~1.6 GB
-    # each inside a worker, measured in doc/SIZING.md), so four in flight at once still fit.
+    # each inside a worker, measured), so four in flight at once still fit.
     task_memory=8192,
     workers=4,
     receive_batch_size=1,
