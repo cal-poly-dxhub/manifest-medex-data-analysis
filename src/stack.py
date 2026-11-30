@@ -69,6 +69,12 @@ WORKER_IMAGE_PLACEHOLDER = "worker-image-not-built-run-deploy-sh"
 # Fargate's maximum container stop timeout: workers finish their batch within this window.
 WORKER_STOP_TIMEOUT = Duration.seconds(120)
 INTAKE_CONTAINER_PORT = 8080
+# HL7/CCDA queue visibility timeout and the longest a worker may hold one batch. The reindex
+# queue keeps 15 minutes: its Lambda consumer needs a timeout longer than the function's.
+INGESTION_VISIBILITY_TIMEOUT_SECONDS = 300
+INGESTION_MAX_PROCESSING_SECONDS = 15 * 60
+# The queue-age alarm fires when messages wait over 5 minutes.
+QUEUE_AGE_SCALE_TO_MAX_SECONDS = 300
 FRONTEND_DIST_MISSING = (
     "Frontend build output was not found at web/dist; run 'make web-build' before synthesis"
 )
@@ -161,8 +167,15 @@ class DataQualityStack(Stack):
         self.error_bucket = self._create_data_bucket("ErrorBucket", "error/")
         self._enable_raw_bucket_event_bridge()
 
-        self.hl7_queue, self.hl7_dead_letter_queue = self._create_queue_pair("Hl7")
-        self.ccda_queue, self.ccda_dead_letter_queue = self._create_queue_pair("Ccda")
+        # The ECS workers renew visibility while they work and release known failures early,
+        # so the timeout only governs how soon a dead worker's messages come back.
+        ingestion_visibility = Duration.seconds(INGESTION_VISIBILITY_TIMEOUT_SECONDS)
+        self.hl7_queue, self.hl7_dead_letter_queue = self._create_queue_pair(
+            "Hl7", ingestion_visibility
+        )
+        self.ccda_queue, self.ccda_dead_letter_queue = self._create_queue_pair(
+            "Ccda", ingestion_visibility
+        )
 
         # Security groups of customer-owned endpoints we imported, keyed by service.
         self._imported_endpoint_security_groups: dict[str, ec2.ISecurityGroup] = {}
@@ -492,7 +505,9 @@ class DataQualityStack(Stack):
             )
         )
 
-    def _create_queue_pair(self, construct_id: str) -> tuple[sqs.Queue, sqs.Queue]:
+    def _create_queue_pair(
+        self, construct_id: str, visibility_timeout: Duration | None = None
+    ) -> tuple[sqs.Queue, sqs.Queue]:
         dead_letter_queue = sqs.Queue(
             self,
             f"{construct_id}DeadLetterQueue",
@@ -514,7 +529,7 @@ class DataQualityStack(Stack):
             encryption_master_key=self.encryption_key,
             enforce_ssl=True,
             retention_period=Duration.days(14),
-            visibility_timeout=Duration.minutes(15),
+            visibility_timeout=visibility_timeout or Duration.minutes(15),
         )
         return queue, dead_letter_queue
 
@@ -1142,6 +1157,8 @@ class DataQualityStack(Stack):
                 "PARSED_BUCKET": self.parsed_bucket.bucket_name,
                 "QUEUE_URL": queue.queue_url,
                 "RECEIVE_BATCH_SIZE": str(lane.receive_batch_size),
+                "VISIBILITY_TIMEOUT_SECONDS": str(INGESTION_VISIBILITY_TIMEOUT_SECONDS),
+                "MAX_PROCESSING_SECONDS": str(INGESTION_MAX_PROCESSING_SECONDS),
                 "SOURCE_FORMAT": source_format,
                 "WORKERS": str(lane.workers),
             },
@@ -1354,8 +1371,18 @@ class DataQualityStack(Stack):
         )
 
     def _create_operational_alarms(self) -> None:
-        self._create_queue_alarms("Hl7", self.hl7_queue, self.hl7_dead_letter_queue)
-        self._create_queue_alarms("Ccda", self.ccda_queue, self.ccda_dead_letter_queue)
+        # Ingestion latency target: alarm when messages wait more than 5 minutes for 5 minutes.
+        for lane_id, queue, dead_letter_queue in (
+            ("Hl7", self.hl7_queue, self.hl7_dead_letter_queue),
+            ("Ccda", self.ccda_queue, self.ccda_dead_letter_queue),
+        ):
+            self._create_queue_alarms(
+                lane_id,
+                queue,
+                dead_letter_queue,
+                max_age_minutes=QUEUE_AGE_SCALE_TO_MAX_SECONDS // 60,
+                sustained_minutes=5,
+            )
         self._create_queue_alarms("Reindex", self.reindex_queue, self.reindex_dead_letter_queue)
         # Sustained capacity near the Aurora ceiling means aurora_max_acu should be raised.
         cloudwatch.Alarm(
@@ -1383,21 +1410,26 @@ class DataQualityStack(Stack):
         construct_id: str,
         queue: sqs.Queue,
         dead_letter_queue: sqs.Queue,
+        *,
+        max_age_minutes: int = 15,
+        sustained_minutes: int = 1,
     ) -> None:
         cloudwatch.Alarm(
             self,
             f"{construct_id}QueueAgeAlarm",
             alarm_description=(
-                f"{construct_id.upper()} queue has unprocessed messages older than 15 minutes"
+                f"{construct_id.upper()} queue has had messages waiting more than "
+                f"{max_age_minutes} minutes for {sustained_minutes} minute(s); processing is "
+                "falling behind"
             ),
             comparison_operator=cloudwatch.ComparisonOperator.GREATER_THAN_THRESHOLD,
-            datapoints_to_alarm=1,
-            evaluation_periods=1,
+            datapoints_to_alarm=sustained_minutes,
+            evaluation_periods=sustained_minutes,
             metric=queue.metric_approximate_age_of_oldest_message(
-                period=Duration.minutes(5),
+                period=Duration.minutes(1),
                 statistic="Maximum",
             ),
-            threshold=900,
+            threshold=max_age_minutes * 60,
             treat_missing_data=cloudwatch.TreatMissingData.NOT_BREACHING,
         )
         cloudwatch.Alarm(

@@ -4,26 +4,30 @@ Each ECS task runs ``WORKERS`` processes. Ingestion is I/O-bound (S3, OpenSearch
 so several processes share one vCPU and overlap their waits. Every process long-polls the
 queue, wraps the received messages in the same ``{"Records": [...]}`` shape SQS delivers
 to Lambda, calls the format handler, and deletes only the messages the handler reports as
-processed; failed ones return to the queue after the visibility timeout and are retried
-until the queue's redrive policy moves them to the dead-letter queue.
+processed. Failed ones are released back to the queue early with a backoff (10 s after the
+first attempt, doubling, at most 2 minutes) and retried until the queue's redrive policy
+moves them to the dead-letter queue.
 
 Graceful shutdown: ECS sends SIGTERM before stopping a task (scale-in or deployment) and
 SIGKILL after the container stop timeout. On SIGTERM every process stops polling, finishes
 the batch it already holds, deletes what succeeded, and exits, so stopping a task does not
 leave messages waiting for their visibility timeout.
 
-Long files: one SQS message is one source file, and a large multi-message HL7 file can take
-longer than the queue's visibility timeout (15 minutes). While a batch is being processed, a
-background heartbeat extends the visibility of the received messages every few minutes, so
-SQS never hands the same file to a second worker mid-processing. The heartbeat stops when
-the batch finishes, and gives up after MAX_PROCESSING_SECONDS so a hung handler cannot hold a
-message forever (it then returns to the queue and is retried normally).
+Visibility timeout and heartbeat: the queue's visibility timeout (5 minutes) is only the
+safety net for a worker that dies without reporting (out of memory, killed task, hang). One
+SQS message is one source file, and a large HL7 batch can take longer than that, so while a
+batch is being processed a background heartbeat renews its visibility three times per
+timeout and SQS never hands the same file to a second worker mid-processing. The heartbeat
+stops when the batch finishes, and gives up after MAX_PROCESSING_SECONDS (15 minutes) so a
+stuck worker cannot hold a message: it then returns to the queue and is retried.
 
 Environment:
     QUEUE_URL           queue to poll (required)
     FORMAT              hl7 | ccda (required); must match the handler's SOURCE_FORMAT
     WORKERS             processes per task (default 4)
     RECEIVE_BATCH_SIZE  messages per receive, 1-10 (default 10)
+    VISIBILITY_TIMEOUT_SECONDS  the queue's visibility timeout (default 300)
+    MAX_PROCESSING_SECONDS      longest a batch is held before it is retried (default 900)
 
 Logs contain counts and error types only, never message bodies, keys, or exception text.
 """
@@ -46,9 +50,19 @@ LOGGER = logging.getLogger("ingestion_worker")
 WAIT_SECONDS = 20
 ERROR_BACKOFF_SECONDS = 5
 SUPERVISOR_POLL_SECONDS = 2
-HEARTBEAT_SECONDS = 300  # extend visibility every 5 minutes while a batch is in progress
-VISIBILITY_EXTENSION_SECONDS = 900  # each extension restores the queue's 15-minute timeout
-MAX_PROCESSING_SECONDS = 6 * 3600  # stop extending after 6 hours (SQS allows up to 12)
+# Must equal the queue's visibility timeout (the stack passes it as VISIBILITY_TIMEOUT_SECONDS).
+# It only matters when a worker dies without saying so (out of memory, killed task, hang):
+# its messages reappear after this long. Known failures are released much sooner (below).
+DEFAULT_VISIBILITY_TIMEOUT_SECONDS = 300
+# The heartbeat renews a batch's visibility while it is still being processed, three times
+# per timeout, so a single slow or failed renewal never lets the batch reappear early.
+HEARTBEAT_FRACTION = 3
+# A batch is never held longer than this: a worker stuck past it gives its messages back.
+DEFAULT_MAX_PROCESSING_SECONDS = 15 * 60
+# Known failures (for example OpenSearch throttling) are returned to the queue early:
+# 10 s after the first failed attempt, doubling each attempt, at most 2 minutes.
+RETRY_BASE_SECONDS = 10
+RETRY_MAX_SECONDS = 120
 FORMATS = frozenset({"hl7", "ccda"})
 
 Handler = Callable[[dict[str, Any], Any], dict[str, list[dict[str, str]]]]
@@ -71,8 +85,9 @@ class _VisibilityHeartbeat:
         queue_url: str,
         messages: list[dict[str, Any]],
         *,
-        interval: float = HEARTBEAT_SECONDS,
-        max_seconds: float = MAX_PROCESSING_SECONDS,
+        visibility_timeout: int = DEFAULT_VISIBILITY_TIMEOUT_SECONDS,
+        interval: float | None = None,
+        max_seconds: float = DEFAULT_MAX_PROCESSING_SECONDS,
     ) -> None:
         self._sqs = sqs
         self._queue_url = queue_url
@@ -80,11 +95,13 @@ class _VisibilityHeartbeat:
             {
                 "Id": str(index),
                 "ReceiptHandle": message["ReceiptHandle"],
-                "VisibilityTimeout": VISIBILITY_EXTENSION_SECONDS,
+                "VisibilityTimeout": visibility_timeout,
             }
             for index, message in enumerate(messages)
         ]
-        self._interval = interval
+        self._interval = (
+            interval if interval is not None else visibility_timeout / HEARTBEAT_FRACTION
+        )
         self._max_seconds = max_seconds
         self._done = threading.Event()
         self._thread = threading.Thread(target=self._run, name="visibility-heartbeat", daemon=True)
@@ -153,11 +170,29 @@ def read_settings(environ: dict[str, str]) -> dict[str, Any]:
     if not 1 <= batch_size <= 10:
         msg = "RECEIVE_BATCH_SIZE must be between 1 and 10"
         raise WorkerConfigError(msg)
+    try:
+        visibility_timeout = int(
+            environ.get("VISIBILITY_TIMEOUT_SECONDS", str(DEFAULT_VISIBILITY_TIMEOUT_SECONDS))
+        )
+        max_processing = int(
+            environ.get("MAX_PROCESSING_SECONDS", str(DEFAULT_MAX_PROCESSING_SECONDS))
+        )
+    except ValueError:
+        msg = "VISIBILITY_TIMEOUT_SECONDS and MAX_PROCESSING_SECONDS must be integers"
+        raise WorkerConfigError(msg) from None
+    if not 30 <= visibility_timeout <= 43_200:
+        msg = "VISIBILITY_TIMEOUT_SECONDS must be between 30 and 43200"
+        raise WorkerConfigError(msg)
+    if not visibility_timeout <= max_processing <= 43_200:
+        msg = "MAX_PROCESSING_SECONDS must be between the visibility timeout and 43200"
+        raise WorkerConfigError(msg)
     return {
         "queue_url": queue_url,
         "format": source_format,
         "workers": workers,
         "batch_size": batch_size,
+        "visibility_timeout": visibility_timeout,
+        "max_processing": max_processing,
     }
 
 
@@ -179,14 +214,55 @@ def _to_event(messages: list[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
+def retry_delay(receive_count: int) -> int:
+    """Seconds before a failed message is offered again: 10, 20, 40, 80, then 120."""
+    attempt = max(1, receive_count)
+    return int(min(RETRY_MAX_SECONDS, RETRY_BASE_SECONDS * 2 ** (attempt - 1)))
+
+
+def _release_for_retry(sqs: _SqsClient, queue_url: str, messages: list[dict[str, Any]]) -> None:
+    """Return failed messages to the queue after a short backoff instead of the full timeout.
+
+    The receive count is unchanged by this, so the dead-letter limit still applies. If the
+    call fails the messages simply reappear when their visibility timeout expires.
+    """
+    entries = []
+    for index, message in enumerate(messages):
+        try:
+            count = int(message.get("Attributes", {}).get("ApproximateReceiveCount", "1"))
+        except ValueError:
+            count = 1
+        entries.append(
+            {
+                "Id": str(index),
+                "ReceiptHandle": message["ReceiptHandle"],
+                "VisibilityTimeout": retry_delay(count),
+            }
+        )
+    try:
+        sqs.change_message_visibility_batch(QueueUrl=queue_url, Entries=entries)
+        _log(
+            "retry_scheduled",
+            messages=len(entries),
+            delaysSeconds=sorted({entry["VisibilityTimeout"] for entry in entries}),
+        )
+    except Exception as error:
+        _log("retry_schedule_failed", errorType=type(error).__name__, messages=len(entries))
+
+
 def process_once(
     sqs: _SqsClient,
     handler: Handler,
     *,
     queue_url: str,
     batch_size: int,
+    visibility_timeout: int = DEFAULT_VISIBILITY_TIMEOUT_SECONDS,
+    max_processing: int = DEFAULT_MAX_PROCESSING_SECONDS,
 ) -> tuple[int, int]:
-    """Receive one batch, process it, and delete the successes; return (ok, failed)."""
+    """Receive one batch, process it, delete the successes, and release the failures early.
+
+    Returns (ok, failed).
+    """
     response = sqs.receive_message(
         QueueUrl=queue_url,
         MaxNumberOfMessages=batch_size,
@@ -197,11 +273,18 @@ def process_once(
     if not messages:
         return 0, 0
     try:
-        with _VisibilityHeartbeat(sqs, queue_url, messages):
+        with _VisibilityHeartbeat(
+            sqs,
+            queue_url,
+            messages,
+            visibility_timeout=visibility_timeout,
+            max_seconds=max_processing,
+        ):
             result = handler(_to_event(messages), None)
     except Exception as error:
-        # Leave the whole batch on the queue; it is retried after the visibility timeout.
+        # The whole batch failed; offer it again after a short backoff.
         _log("batch_failed", errorType=type(error).__name__, messages=len(messages))
+        _release_for_retry(sqs, queue_url, messages)
         return 0, len(messages)
     failed_ids = {item["itemIdentifier"] for item in result.get("batchItemFailures", [])}
     done = [
@@ -211,7 +294,10 @@ def process_once(
     ]
     if done:
         sqs.delete_message_batch(QueueUrl=queue_url, Entries=done)
-    return len(done), len(messages) - len(done)
+    failed = [message for message in messages if message["MessageId"] in failed_ids]
+    if failed:
+        _release_for_retry(sqs, queue_url, failed)
+    return len(done), len(failed)
 
 
 def run_loop(
@@ -221,12 +307,21 @@ def run_loop(
     queue_url: str,
     batch_size: int,
     stop: EventType,
+    visibility_timeout: int = DEFAULT_VISIBILITY_TIMEOUT_SECONDS,
+    max_processing: int = DEFAULT_MAX_PROCESSING_SECONDS,
 ) -> None:
     """Poll until ``stop`` is set; a batch already received always finishes first."""
     processed = 0
     while not stop.is_set():
         try:
-            ok, failed = process_once(sqs, handler, queue_url=queue_url, batch_size=batch_size)
+            ok, failed = process_once(
+                sqs,
+                handler,
+                queue_url=queue_url,
+                batch_size=batch_size,
+                visibility_timeout=visibility_timeout,
+                max_processing=max_processing,
+            )
         except Exception as error:
             # SQS or network errors: back off and keep polling rather than exiting.
             _log("receive_failed", errorType=type(error).__name__)
@@ -251,6 +346,8 @@ def _worker_main(settings: dict[str, Any], stop: EventType) -> None:
         queue_url=settings["queue_url"],
         batch_size=settings["batch_size"],
         stop=stop,
+        visibility_timeout=settings["visibility_timeout"],
+        max_processing=settings["max_processing"],
     )
 
 

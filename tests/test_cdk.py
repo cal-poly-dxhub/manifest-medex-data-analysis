@@ -138,7 +138,13 @@ def test_queues_are_separate_encrypted_tls_only_and_redrive_after_five_receives(
     )
     processing = [queue for queue in queues.values() if "RedrivePolicy" in queue["Properties"]]
     assert len(processing) == 3
-    assert all(queue["Properties"]["VisibilityTimeout"] == 900 for queue in processing)
+    # HL7/CCDA: 5 minutes (workers renew while working and release failures early);
+    # reindex: 15 minutes, because its Lambda consumer needs longer than the function timeout.
+    assert sorted(queue["Properties"]["VisibilityTimeout"] for queue in processing) == [
+        300,
+        300,
+        900,
+    ]
     assert all(queue["Properties"]["RedrivePolicy"]["maxReceiveCount"] == 5 for queue in processing)
 
     queue_policies = template.find_resources("AWS::SQS::QueuePolicy")
@@ -232,6 +238,10 @@ def test_ingestion_workers_are_private_arm_fargate_tasks_with_lane_settings() ->
     )
     assert "Hl7Queue" in json.dumps(hl7["environment"]["QUEUE_URL"])
     assert "CcdaQueue" in json.dumps(ccda["environment"]["QUEUE_URL"])
+    # Workers renew visibility to match the queue's 5-minute timeout and hold a batch 15 min max.
+    for lane in (hl7, ccda):
+        assert lane["environment"]["VISIBILITY_TIMEOUT_SECONDS"] == "300"
+        assert lane["environment"]["MAX_PROCESSING_SECONDS"] == "900"
 
     services = template.find_resources("AWS::ECS::Service")
     assert len(services) == 2
@@ -1431,7 +1441,9 @@ def test_reindex_queue_has_dead_letter_queue_and_operational_alarms() -> None:
 
     alarms = template.find_resources("AWS::CloudWatch::Alarm")
     descriptions = {alarm["Properties"].get("AlarmDescription", "") for alarm in alarms.values()}
-    assert any("REINDEX queue has unprocessed messages" in text for text in descriptions)
+    assert any(
+        "REINDEX queue has had messages waiting more than 15 minutes" in t for t in descriptions
+    )
     assert any(
         "REINDEX dead-letter queue contains failed messages" in text for text in descriptions
     )
