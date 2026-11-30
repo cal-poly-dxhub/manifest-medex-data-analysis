@@ -191,7 +191,7 @@ Senders that today post Prism's **Clinical Message Intake** JSON (`POST /prism/o
 - A `200` means the message and envelope are stored in S3. Parsing happens afterwards in the normal pipeline; a message that fails to parse shows up in the error bucket and DLQ, not in the API response.
 - Chunked uploads are accepted; the load balancer forwards them with a `Content-Length`.
 - Required fields (as in Prism's spec): `sourceMessageId`, `messageDate`, `clinicalMessageType` (`HL7V2` or `CCDA`), `sourceFacilityId`, `patientId`, `patientIdAa`, `contents`. Missing or invalid ones get `400`. Requests over `intake_max_request_mb` get `413`. A storage problem returns `503` with `Retry-After`, so the sender retries.
-- If `contents` has both, the `PROCESSED` entry is used (Prism's recommendation), otherwise `RAW`.
+- Only the `RAW` entry in `contents` is ingested; a `PROCESSED` entry is ignored (it stays in the request archive). A request without a `RAW` entry gets `400`.
 - A re-sent message (same facility, message date, and `sourceMessageId`) **replaces** the earlier one, as in Prism.
 - The envelope's `sourceFacilityId` takes precedence over MSH-4 for facility attribution.
 - Archived request bodies are deleted after `intake_archive_retention_days`. Logs never contain bodies, envelope fields, or keys.

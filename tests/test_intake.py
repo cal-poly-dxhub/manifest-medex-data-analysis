@@ -123,7 +123,7 @@ def test_hl7_request_maps_to_stable_keys_and_sidecar_without_content() -> None:
 def test_ccda_request_routes_to_ccda_lane() -> None:
     envelope = _envelope(
         clinicalMessageType="CCDA",
-        contents=[{"processedLevel": "PROCESSED", "content": base64.b64encode(CCDA).decode()}],
+        contents=[{"processedLevel": "RAW", "content": base64.b64encode(CCDA).decode()}],
     )
     message = server.parse_request(
         json.dumps(envelope).encode(), settings=_settings(), received_at=RECEIVED
@@ -133,11 +133,11 @@ def test_ccda_request_routes_to_ccda_lane() -> None:
     assert message.content == CCDA
 
 
-def test_processed_content_is_preferred_over_raw() -> None:
+def test_raw_content_is_always_used_and_processed_is_ignored() -> None:
     envelope = _envelope(
         contents=[
-            {"processedLevel": "RAW", "content": base64.b64encode(b"MSH|raw").decode()},
-            {"processedLevel": "PROCESSED", "content": base64.b64encode(HL7).decode()},
+            {"processedLevel": "PROCESSED", "content": base64.b64encode(b"MSH|processed").decode()},
+            {"processedLevel": "RAW", "content": base64.b64encode(HL7).decode()},
         ]
     )
     message = server.parse_request(
@@ -145,6 +145,19 @@ def test_processed_content_is_preferred_over_raw() -> None:
     )
     assert message.content_index == 1
     assert message.content == HL7
+    assert message.envelope["selectedContentIndex"] == 1
+
+
+def test_request_without_raw_content_is_rejected() -> None:
+    envelope = _envelope(
+        contents=[{"processedLevel": "PROCESSED", "content": base64.b64encode(HL7).decode()}]
+    )
+    with pytest.raises(IntakeError) as raised:
+        server.parse_request(
+            json.dumps(envelope).encode(), settings=_settings(), received_at=RECEIVED
+        )
+    assert raised.value.status == HTTPStatus.BAD_REQUEST
+    assert "RAW" in raised.value.message
 
 
 def test_mime_wrapped_base64_is_accepted() -> None:
