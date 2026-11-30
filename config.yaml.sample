@@ -82,7 +82,7 @@ hl7_backlog_target:        # visible messages per task to scale toward, default 
 hl7_max_object_mb:         # largest HL7 file in MiB, default 512 (streamed in 500-message chunks)
 
 ccda_task_cpu:             # default 1024
-ccda_task_memory:          # default 8192 (fits four ~100 MB CCDAs in flight)
+ccda_task_memory:          # default 8192 (a ~100 MB CCDA needs ~2 GB while parsing; see README limits)
 ccda_workers:              # default 4
 ccda_receive_batch_size:   # default 1
 ccda_min_tasks:            # default 2
@@ -107,7 +107,7 @@ aurora_max_acu:            # default 16
 # JSON. Runs behind an INTERNAL HTTPS load balancer (never internet-facing). See
 # DEPLOYMENT.md "Optional: message intake API" before enabling.
 enable_intake: false
-intake_sender_id: sender            # lowercase name of the one sender, e.g. rhapsody
+intake_sender_ids: sender           # comma-separated sender names (1-5), each gets its own API key, e.g. rhapsody,healthshare
 intake_source_cidrs:                # sender networks, private IPv4 /16 or narrower, comma-separated
 intake_certificate_arn:             # ACM certificate for the intake hostname (required when enabled)
 intake_max_request_mb:              # largest accepted request, default 150 (a ~110 MiB CCDA after base64)

@@ -1827,7 +1827,7 @@ def _build_intake_stack(**overrides: Any) -> Template:
         "project_name": "manifest-medex-data-quality",
         "environment": DeploymentEnvironment.DEV,
         "enable_intake": True,
-        "intake_sender_id": "rhapsody",
+        "intake_sender_ids": ("rhapsody", "health-share"),
         "intake_source_cidrs": ("10.50.0.0/16", "192.168.192.0/19"),
         "intake_certificate_arn": _INTAKE_CERT,
     }
@@ -1902,26 +1902,37 @@ def test_intake_service_is_private_and_gets_its_key_from_secrets_manager() -> No
     )
     (container,) = task["Properties"]["ContainerDefinitions"]
     assert container["Command"] == ["python", "-m", "intake.server"]
-    assert [secret["Name"] for secret in container["Secrets"]] == ["INTAKE_API_SECRET"]
-    assert ":secret::" in json.dumps(container["Secrets"][0]["ValueFrom"])
+    assert [secret["Name"] for secret in container["Secrets"]] == [
+        "INTAKE_API_SECRET_RHAPSODY",
+        "INTAKE_API_SECRET_HEALTH_SHARE",
+    ]
+    assert all(":secret::" in json.dumps(item["ValueFrom"]) for item in container["Secrets"])
     assert not any("SECRET" in item["Name"] for item in container["Environment"])
     environment = {item["Name"]: item["Value"] for item in container["Environment"]}
-    assert environment["INTAKE_SENDER_ID"] == "rhapsody"
+    assert environment["INTAKE_SENDER_IDS"] == "rhapsody,health-share"
     assert environment["MAX_REQUEST_BYTES"] == str(150 * 1024 * 1024)
     assert environment["MAX_CCDA_OBJECT_BYTES"] == str(110 * 1024 * 1024)
     assert environment["MAX_HL7_OBJECT_BYTES"] == str(512 * 1024 * 1024)
     assert int(environment["MAX_INFLIGHT_BYTES"]) == 4096 * 1024 * 1024 // 3
 
-    (secret,) = [
-        s
+    # One independently rotatable key per sender, each in its own secret.
+    secrets = {
+        k: s
         for k, s in template.find_resources("AWS::SecretsManager::Secret").items()
         if k.startswith("IntakeApiKey")
-    ]
-    generator = secret["Properties"]["GenerateSecretString"]
-    assert generator["GenerateStringKey"] == "secret"
-    assert generator["PasswordLength"] == 48
-    assert json.loads(generator["SecretStringTemplate"]) == {"id": "rhapsody"}
-    assert "KmsKeyId" in secret["Properties"]
+    }
+    assert len(secrets) == 2
+    by_sender = {}
+    for secret in secrets.values():
+        generator = secret["Properties"]["GenerateSecretString"]
+        assert generator["GenerateStringKey"] == "secret"
+        assert generator["PasswordLength"] == 48
+        assert "KmsKeyId" in secret["Properties"]
+        by_sender[json.loads(generator["SecretStringTemplate"])["id"]] = secret
+    assert set(by_sender) == {"rhapsody", "health-share"}
+    assert by_sender["health-share"]["Properties"]["Name"] == (
+        "manifest-medex-data-quality-dev/intake/senders/health-share"
+    )
     assert any(
         "secretsmanager" in json.dumps(endpoint)
         for endpoint in template.find_resources("AWS::EC2::VPCEndpoint").values()
@@ -1969,8 +1980,11 @@ def test_intake_role_writes_only_and_archive_bucket_is_private_and_expiring() ->
     assert archive["LifecycleConfiguration"]["Rules"][0]["ExpirationInDays"] == 30
 
     outputs = template.to_json()["Outputs"]
-    for name in ("IntakeLoadBalancerDnsName", "IntakeApiKeySecretArn", "IntakeArchiveBucketName"):
+    for name in ("IntakeLoadBalancerDnsName", "IntakeApiKeySecretArns", "IntakeArchiveBucketName"):
         assert name in outputs
+    arns = json.dumps(outputs["IntakeApiKeySecretArns"])
+    assert "rhapsody=" in arns
+    assert "health-share=" in arns
 
 
 def test_ingestion_workers_may_read_their_lane_envelopes() -> None:

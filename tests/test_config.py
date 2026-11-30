@@ -299,3 +299,27 @@ def test_invalid_ingestion_settings_are_rejected(context: dict[str, str], messag
     # validation (pydantic's ValidationError, itself a ValueError).
     with pytest.raises(ValueError, match=message):
         AppConfig.from_context(App(context=context).node)
+
+
+def test_intake_sender_ids_parse_from_list_and_legacy_single_key() -> None:
+    config = AppConfig.from_context(
+        App(context={"intake_sender_ids": "rhapsody, healthshare"}).node
+    )
+    assert config.intake_sender_ids == ("rhapsody", "healthshare")
+    legacy = AppConfig.from_context(App(context={"intake_sender_id": "rhapsody"}).node)
+    assert legacy.intake_sender_ids == ("rhapsody",)
+    assert AppConfig.from_context(App().node).intake_sender_ids == ("sender",)
+
+
+@pytest.mark.parametrize(
+    ("senders", "message"),
+    [
+        ("rhapsody,rhapsody", "must not repeat"),
+        ("Rhapsody", "lowercase"),
+        ("a,b,c,d,e,f", "1 to 5"),
+        ("9engine", "lowercase"),
+    ],
+)
+def test_invalid_intake_sender_ids_are_rejected(senders: str, message: str) -> None:
+    with pytest.raises(ValueError, match=message):
+        AppConfig.from_context(App(context={"intake_sender_ids": senders}).node)

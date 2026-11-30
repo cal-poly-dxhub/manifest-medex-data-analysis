@@ -140,7 +140,7 @@ When it succeeds it prints the outputs you need next:
 | `UserPoolClientId`, `UserPoolHostedUiDomain` | Sign-in configuration (informational) |
 | `RawBucketName` | Where to upload HL7 and CCDA files (step 4) |
 | `OpenSearchCollectionName` | For finding the Dashboards URL |
-| `IntakeLoadBalancerDnsName`, `IntakeApiKeySecretArn`, `IntakeArchiveBucketName` | Only with `enable_intake`: where senders post, the API key, and the request archive |
+| `IntakeLoadBalancerDnsName`, `IntakeApiKeySecretArns`, `IntakeArchiveBucketName` | Only with `enable_intake`: where senders post, each sender's API key secret (`<sender>=<ARN>,...`), and the request archive |
 
 All outputs are also saved to `cdk-outputs.json`.
 
@@ -165,18 +165,18 @@ Senders that today post Prism's **Clinical Message Intake** JSON (`POST /prism/o
 
 **Network.** The load balancer is **internal** (no public address) in the stack's private subnets, listens on **HTTPS 443 only** (TLS 1.2/1.3), and its security group admits only `intake_source_cidrs`. Intake tasks have no public IP and accept traffic only from the load balancer. Senders reach it over your VPN or transit gateway.
 
-**Authentication.** One sender, one API key, generated into Secrets Manager. Senders send it exactly as they did to Prism: `Authorization: ApiKey base64(<sender_id>:<secret>)` (or `Basic` with the same pair). Requests without a valid key get `401` before the body is read; without a configured key the service accepts nothing. This API-key scheme is a deliberate decision made for Prism compatibility. **Mutual TLS (client certificates on the load balancer) is the recommended upgrade** and needs no payload change.
+**Authentication.** Each sender in `intake_sender_ids` (up to five) gets its own API key, generated into its own Secrets Manager secret (`<stack>/intake/senders/<sender>`). Senders send it exactly as they did to Prism: `Authorization: ApiKey base64(<sender_id>:<secret>)` (or `Basic` with the same pair). Requests without a valid key get `401` before the body is read; without a configured key the service accepts nothing. This API-key scheme is a deliberate decision made for Prism compatibility. **Mutual TLS (client certificates on the load balancer) is the recommended upgrade** and needs no payload change.
 
 **Before enabling:**
 1. **Certificate.** Production: import the intake hostname's certificate from your internal CA into ACM (`aws acm import-certificate`). Testing: a self-signed certificate imported into ACM is fine. Put the ARN in `intake_certificate_arn`.
 2. **Sender networks.** Set `intake_source_cidrs` to the sender's source ranges (private IPv4, /16 or narrower).
-3. Set `enable_intake: true` and `intake_sender_id` (e.g. `rhapsody`), then run `./deploy.sh`.
+3. Set `enable_intake: true` and `intake_sender_ids` (comma-separated, e.g. `rhapsody,healthshare`), then run `./deploy.sh`. (`intake_sender_id`, a single sender, is still accepted.)
 
 **After deploying:**
 1. Point the hostname on the certificate at the `IntakeLoadBalancerDnsName` output (a CNAME in your internal DNS).
-2. Read the key and hand it to the sender's administrator through your normal secret-sharing process (never email or chat):
+2. For each sender, read its key (the ARN is in `IntakeApiKeySecretArns`) and hand it to that sender's administrator through your normal secret-sharing process (never email or chat):
    ```bash
-   aws secretsmanager get-secret-value --secret-id <IntakeApiKeySecretArn> --query SecretString --output text
+   aws secretsmanager get-secret-value --secret-id <stack>/intake/senders/<sender> --query SecretString --output text
    ```
    The value is `{"id": "<sender_id>", "secret": "<secret>"}`; the sender's header is `ApiKey ` + base64 of `<id>:<secret>`.
 3. Confirm the gate from inside the network: a request **without** credentials must return `401` with `WWW-Authenticate: ApiKey`, before you send any real message:
@@ -192,11 +192,14 @@ Senders that today post Prism's **Clinical Message Intake** JSON (`POST /prism/o
 - Chunked uploads are accepted; the load balancer forwards them with a `Content-Length`.
 - Required fields (as in Prism's spec): `sourceMessageId`, `messageDate`, `clinicalMessageType` (`HL7V2` or `CCDA`), `sourceFacilityId`, `patientId`, `patientIdAa`, `contents`. Missing or invalid ones get `400`. Requests over `intake_max_request_mb` get `413`. A storage problem returns `503` with `Retry-After`, so the sender retries.
 - Only the `RAW` entry in `contents` is ingested; a `PROCESSED` entry is ignored (it stays in the request archive). A request without a `RAW` entry gets `400`.
+- Every stored message records the sender that authenticated (`intake-sender` object metadata and `intakeSender` in the envelope sidecar).
 - A re-sent message (same facility, message date, and `sourceMessageId`) **replaces** the earlier one, as in Prism.
 - The envelope's `sourceFacilityId` takes precedence over MSH-4 for facility attribution.
 - Archived request bodies are deleted after `intake_archive_retention_days`. Logs never contain bodies, envelope fields, or keys.
 
-**Rotating the key:** `aws secretsmanager put-secret-value` with a new `{"id": ..., "secret": ...}`, then force a new deployment of the intake service (`aws ecs update-service --force-new-deployment`), and update the sender at the same time.
+**Rotating a key:** `aws secretsmanager put-secret-value --secret-id <stack>/intake/senders/<sender>` with a new `{"id": "<sender>", "secret": ...}`, then force a new deployment of the intake service (`aws ecs update-service --force-new-deployment`), and update the sender at the same time.
+
+**Upgrading from a single-sender intake deployment.** Keys now live at `<stack>/intake/senders/<sender>`. The first deploy of this version creates a new secret, and therefore a **new key**, for every sender, including the one that existed before. Hand each sender its new key before or right after the deploy; the old key stops working when the intake tasks restart. The previous secret (`<stack>/intake/<sender>`) is retained and no longer used; delete it once senders have switched (`aws secretsmanager delete-secret --secret-id <stack>/intake/<sender>`).
 
 ## 3. Create the first user
 

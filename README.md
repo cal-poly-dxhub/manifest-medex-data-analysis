@@ -233,7 +233,7 @@ All values are production defaults in every environment and can be overridden in
 
 ## Optional message intake API
 
-For senders that post Prism's Clinical Message Intake JSON, an optional intake service (`enable_intake`, off by default) runs behind an **internal** HTTPS load balancer. It validates the request, writes the decoded message to `incoming/...` (so the normal pipeline picks it up) and the envelope to an encrypted sidecar under `envelopes/...`. It archives the exact request in a private bucket with time-limited retention. The worker merges the envelope into every document as top-level fields, named like Prism's index: `patientId`, `patientIdAa`, `patientMpiId`, `patientMpiId_old`, `sourceFacility`, `sourceFacilityId` (overrides MSH-4), `messageEventType`, `resultType`, `sendingApplication`, `receivingApplication`, `sourceMessageId`, `messageDate`, `sourceLastUpdatedTime`, `timeZoneId`, `clinicalMessageType`, `messageProcessedLevel`, `messageReceivedDate`, `otherAttributes` and `contentOtherAttributes` (free-form attributes are dropped if they exceed 200 values or 5 levels). Messages received through the API are identified by their stable key, so a re-sent message replaces the earlier document. Only the `RAW` content entry is ingested (the sender's `PROCESSED` copy is ignored, since the platform measures what the source system sent); a request without `RAW` gets `400`. Setup, authentication (one API key per the customer's request; mutual TLS recommended), and verification are in DEPLOYMENT.md.
+For senders that post Prism's Clinical Message Intake JSON, an optional intake service (`enable_intake`, off by default) runs behind an **internal** HTTPS load balancer. It validates the request, writes the decoded message to `incoming/...` (so the normal pipeline picks it up) and the envelope to an encrypted sidecar under `envelopes/...`. It archives the exact request in a private bucket with time-limited retention. The worker merges the envelope into every document as top-level fields, named like Prism's index: `patientId`, `patientIdAa`, `patientMpiId`, `patientMpiId_old`, `sourceFacility`, `sourceFacilityId` (overrides MSH-4), `messageEventType`, `resultType`, `sendingApplication`, `receivingApplication`, `sourceMessageId`, `messageDate`, `sourceLastUpdatedTime`, `timeZoneId`, `clinicalMessageType`, `messageProcessedLevel`, `messageReceivedDate`, `otherAttributes` and `contentOtherAttributes` (free-form attributes are dropped if they exceed 200 values or 5 levels). Messages received through the API are identified by their stable key, so a re-sent message replaces the earlier document. Only the `RAW` content entry is ingested (the sender's `PROCESSED` copy is ignored, since the platform measures what the source system sent); a request without `RAW` gets `400`. Each configured sender (`intake_sender_ids`, up to five) has its own API key, and every message records which sender delivered it. Setup, authentication (API keys per the customer's request; mutual TLS recommended), and verification are in DEPLOYMENT.md.
 
 ## Aurora capacity
 
@@ -598,7 +598,7 @@ The application limits raw objects per lane (HL7 512 MiB, CCDA 110 MiB) and bulk
 - Public Dashboards without an explicit role.
 - A Dashboard role from a different account.
 - Invalid Fargate CPU/memory pairs, `min_tasks` above `max_tasks`, or Aurora ACU values that are out of order or not multiples of 0.5.
-- `enable_intake` without `intake_source_cidrs` or `intake_certificate_arn`; a source range that is not private IPv4 or is wider than `/16`; an `intake_sender_id` that is not lowercase letters, digits, and hyphens.
+- `enable_intake` without `intake_source_cidrs` or `intake_certificate_arn`; a source range that is not private IPv4 or is wider than `/16`; an `intake_sender_ids` list that is empty, longer than five, repeats a sender, or has a name that is not lowercase letters, digits, and hyphens.
 
 Correct the context values rather than bypassing validation.
 
@@ -630,7 +630,7 @@ Correct the context values rather than bypassing validation.
 
 **Intake API (optional)**
 
-- One sender and one API key. A bearer API key is weaker than mutual TLS (the recommended upgrade). Rotating the key needs the sender to switch at the same time, since only one key is valid.
+- Up to five senders, one API key each. A bearer API key is weaker than mutual TLS (the recommended upgrade). Rotating a sender's key needs that sender to switch at the same time, since each sender has only one valid key (other senders are unaffected).
 - Only the `RAW` content entry is ingested; a `PROCESSED` entry is kept only in the request archive, and a request with no `RAW` entry is rejected.
 - A `200` response means the message was stored, not that it parsed. Parse failures afterwards are not reported back to the sender; they appear in the error bucket, worker logs, and DLQ.
 - Only `POST /prism/ods/clinical-message` (and `/clinical-message`) and an authenticated status check are implemented; other Prism endpoints are not.

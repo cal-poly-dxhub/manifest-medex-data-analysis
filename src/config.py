@@ -70,6 +70,9 @@ _FARGATE_MEMORY_BY_CPU = {
     2048: frozenset(range(4096, 16385, 1024)),
 }
 # The intake service is I/O-light, so it also allows 0.5 vCPU tasks.
+# Each intake sender gets its own Secrets Manager key; a handful covers integration engines.
+MAX_INTAKE_SENDERS = 5
+_INTAKE_SENDER_PATTERN = re.compile(r"^[a-z][a-z0-9-]{0,31}$")
 _INTAKE_FARGATE_MEMORY_BY_CPU = {
     512: frozenset(range(1024, 4097, 1024)),
     **_FARGATE_MEMORY_BY_CPU,
@@ -226,11 +229,11 @@ class AppConfig(BaseModel):
     aurora_max_acu: float = Field(default=16.0, ge=1, le=256)
     # Optional Prism-compatible message intake API (off by default). It runs behind an
     # internal (never internet-facing) HTTPS load balancer that admits only
-    # intake_source_cidrs, and authenticates one sender with an API key kept in Secrets
-    # Manager. The API key scheme is a documented decision made at the customer's request
-    # for Prism compatibility; mutual TLS is the recommended upgrade.
+    # intake_source_cidrs, and authenticates each sender with its own API key kept in
+    # Secrets Manager. The API key scheme is a documented decision made at the customer's
+    # request for Prism compatibility; mutual TLS is the recommended upgrade.
     enable_intake: bool = False
-    intake_sender_id: str = Field(default="sender", pattern=r"^[a-z][a-z0-9-]{0,31}$")
+    intake_sender_ids: tuple[str, ...] = ("sender",)
     intake_source_cidrs: tuple[str, ...] = ()
     intake_certificate_arn: str | None = Field(
         default=None, pattern=r"^arn:aws[a-z-]*:acm:[a-z0-9-]+:\d{12}:certificate/[0-9a-f-]{36}$"
@@ -358,6 +361,19 @@ class AppConfig(BaseModel):
         return self
 
     def _validate_intake(self) -> None:
+        if not 1 <= len(self.intake_sender_ids) <= MAX_INTAKE_SENDERS:
+            msg = f"intake_sender_ids must list 1 to {MAX_INTAKE_SENDERS} senders"
+            raise ValueError(msg)
+        if len(set(self.intake_sender_ids)) != len(self.intake_sender_ids):
+            msg = "intake_sender_ids must not repeat a sender"
+            raise ValueError(msg)
+        for sender in self.intake_sender_ids:
+            if not _INTAKE_SENDER_PATTERN.fullmatch(sender):
+                msg = (
+                    f"intake sender id {sender!r} must be lowercase letters, digits, and "
+                    "hyphens, starting with a letter (at most 32 characters)"
+                )
+                raise ValueError(msg)
         for cidr in self.intake_source_cidrs:
             try:
                 network = ipaddress.ip_network(cidr, strict=True)
@@ -453,7 +469,12 @@ class AppConfig(BaseModel):
             aurora_min_acu=_context_float(node.try_get_context("aurora_min_acu"), default=2.0),
             aurora_max_acu=_context_float(node.try_get_context("aurora_max_acu"), default=16.0),
             enable_intake=_context_bool(node.try_get_context("enable_intake"), default=False),
-            intake_sender_id=str(node.try_get_context("intake_sender_id") or "sender").strip(),
+            # intake_sender_id (one sender) is the earlier key; intake_sender_ids supersedes it.
+            intake_sender_ids=_context_list(
+                node.try_get_context("intake_sender_ids")
+                or node.try_get_context("intake_sender_id")
+                or "sender"
+            ),
             intake_source_cidrs=_context_list(node.try_get_context("intake_source_cidrs")),
             intake_certificate_arn=(
                 str(value).strip()

@@ -14,6 +14,7 @@ from intake import server
 from intake.server import IntakeError, IntakeSettings
 
 SECRET = "s3cr3t-value-with-enough-entropy-0123456789ab"  # noqa: S105 - test fixture
+SECOND_SECRET = "an0ther-s3cret-for-the-second-sender-0123456"  # noqa: S105 - test fixture
 HL7 = (
     b"MSH|^~\\&|SYNTH|FAC|DEST|DEST|20260810120000||ADT^A08|MSG-1|P|2.5.1\r"
     b"PID|1||12345^^^KHS||DOE^JANE\r"
@@ -26,8 +27,7 @@ def _settings(**overrides: Any) -> IntakeSettings:
     values: dict[str, Any] = {
         "raw_bucket": "raw-bucket",
         "archive_bucket": "archive-bucket",
-        "sender_id": "rhapsody",
-        "sender_secret": SECRET,
+        "senders": {"rhapsody": SECRET, "healthshare": SECOND_SECRET},
         "max_request_bytes": 1024 * 1024,
         "max_hl7_object_bytes": 512 * 1024,
         "max_ccda_object_bytes": 1024 * 1024,
@@ -97,8 +97,21 @@ def test_invalid_credentials_are_rejected(header: str | None) -> None:
 
 
 def test_missing_configured_secret_rejects_everyone() -> None:
-    settings = _settings(sender_secret="")
+    settings = _settings(senders={"rhapsody": ""})
     assert server.authenticate(_token("ApiKey", secret=""), settings) is None
+    assert server.authenticate(_token("ApiKey"), _settings(senders={})) is None
+
+
+def test_each_sender_authenticates_only_with_its_own_key() -> None:
+    settings = _settings()
+    assert server.authenticate(_token("ApiKey"), settings) == "rhapsody"
+    assert (
+        server.authenticate(_token("ApiKey", "healthshare", SECOND_SECRET), settings)
+        == "healthshare"
+    )
+    # A valid key presented under the other sender's id is rejected both ways.
+    assert server.authenticate(_token("ApiKey", "healthshare", SECRET), settings) is None
+    assert server.authenticate(_token("ApiKey", "rhapsody", SECOND_SECRET), settings) is None
 
 
 # ---- validation and key layout --------------------------------------------------------
@@ -106,7 +119,10 @@ def test_missing_configured_secret_rejects_everyone() -> None:
 
 def test_hl7_request_maps_to_stable_keys_and_sidecar_without_content() -> None:
     message = server.parse_request(
-        json.dumps(_envelope()).encode(), settings=_settings(), received_at=RECEIVED
+        json.dumps(_envelope()).encode(),
+        settings=_settings(),
+        received_at=RECEIVED,
+        sender="rhapsody",
     )
 
     assert message.raw_key == "incoming/hl7/participant=ARR_CA_ARMC_H/2026/11/18/MSG-1.hl7"
@@ -126,7 +142,7 @@ def test_ccda_request_routes_to_ccda_lane() -> None:
         contents=[{"processedLevel": "RAW", "content": base64.b64encode(CCDA).decode()}],
     )
     message = server.parse_request(
-        json.dumps(envelope).encode(), settings=_settings(), received_at=RECEIVED
+        json.dumps(envelope).encode(), settings=_settings(), received_at=RECEIVED, sender="rhapsody"
     )
     assert message.raw_key.startswith("incoming/ccda/participant=ARR_CA_ARMC_H/")
     assert message.raw_key.endswith(".xml")
@@ -141,7 +157,7 @@ def test_raw_content_is_always_used_and_processed_is_ignored() -> None:
         ]
     )
     message = server.parse_request(
-        json.dumps(envelope).encode(), settings=_settings(), received_at=RECEIVED
+        json.dumps(envelope).encode(), settings=_settings(), received_at=RECEIVED, sender="rhapsody"
     )
     assert message.content_index == 1
     assert message.content == HL7
@@ -154,17 +170,40 @@ def test_request_without_raw_content_is_rejected() -> None:
     )
     with pytest.raises(IntakeError) as raised:
         server.parse_request(
-            json.dumps(envelope).encode(), settings=_settings(), received_at=RECEIVED
+            json.dumps(envelope).encode(),
+            settings=_settings(),
+            received_at=RECEIVED,
+            sender="rhapsody",
         )
     assert raised.value.status == HTTPStatus.BAD_REQUEST
     assert "RAW" in raised.value.message
+
+
+def test_sidecar_and_metadata_record_the_authenticated_sender() -> None:
+    s3 = FakeS3()
+    body = json.dumps(_envelope()).encode()
+    message = server.parse_request(
+        body, settings=_settings(), received_at=RECEIVED, sender="healthshare"
+    )
+    server.store(
+        s3,
+        body,
+        message,
+        settings=_settings(),
+        received_at=RECEIVED,
+        request_id="req-2",
+        sender="healthshare",
+    )
+    _, sidecar, raw = s3.puts
+    assert json.loads(sidecar["Body"])["intakeSender"] == "healthshare"
+    assert raw["Metadata"]["intake-sender"] == "healthshare"
 
 
 def test_mime_wrapped_base64_is_accepted() -> None:
     encoded = base64.encodebytes(HL7).decode()  # 76-character lines
     envelope = _envelope(contents=[{"processedLevel": "RAW", "content": encoded}])
     message = server.parse_request(
-        json.dumps(envelope).encode(), settings=_settings(), received_at=RECEIVED
+        json.dumps(envelope).encode(), settings=_settings(), received_at=RECEIVED, sender="rhapsody"
     )
     assert message.content == HL7
 
@@ -172,7 +211,7 @@ def test_mime_wrapped_base64_is_accepted() -> None:
 def test_unsafe_identifiers_are_hashed_into_keys() -> None:
     envelope = _envelope(sourceMessageId="../../etc/passwd", sourceFacilityId="A B/C")
     message = server.parse_request(
-        json.dumps(envelope).encode(), settings=_settings(), received_at=RECEIVED
+        json.dumps(envelope).encode(), settings=_settings(), received_at=RECEIVED, sender="rhapsody"
     )
     assert ".." not in message.raw_key
     assert message.raw_key.startswith("incoming/hl7/participant=x-")
@@ -212,7 +251,10 @@ def test_invalid_envelopes_are_rejected(
 ) -> None:
     with pytest.raises(IntakeError) as raised:
         server.parse_request(
-            json.dumps(_envelope(**change)).encode(), settings=_settings(), received_at=RECEIVED
+            json.dumps(_envelope(**change)).encode(),
+            settings=_settings(),
+            received_at=RECEIVED,
+            sender="rhapsody",
         )
     assert raised.value.status == status
     assert text in raised.value.message
@@ -223,23 +265,38 @@ def test_oversized_decoded_content_is_rejected_with_413() -> None:
     envelope = _envelope(contents=[{"processedLevel": "RAW", "content": big}])
     with pytest.raises(IntakeError) as raised:
         server.parse_request(
-            json.dumps(envelope).encode(), settings=_settings(), received_at=RECEIVED
+            json.dumps(envelope).encode(),
+            settings=_settings(),
+            received_at=RECEIVED,
+            sender="rhapsody",
         )
     assert raised.value.status == HTTPStatus.REQUEST_ENTITY_TOO_LARGE
 
 
 def test_non_json_body_is_rejected() -> None:
     with pytest.raises(IntakeError) as raised:
-        server.parse_request(b"not json", settings=_settings(), received_at=RECEIVED)
+        server.parse_request(
+            b"not json", settings=_settings(), received_at=RECEIVED, sender="rhapsody"
+        )
     assert raised.value.status == HTTPStatus.BAD_REQUEST
 
 
 def test_store_archives_then_writes_sidecar_then_message_with_version_link() -> None:
     s3 = FakeS3()
     body = json.dumps(_envelope()).encode()
-    message = server.parse_request(body, settings=_settings(), received_at=RECEIVED)
+    message = server.parse_request(
+        body, settings=_settings(), received_at=RECEIVED, sender="rhapsody"
+    )
 
-    server.store(s3, body, message, settings=_settings(), received_at=RECEIVED, request_id="req-1")
+    server.store(
+        s3,
+        body,
+        message,
+        settings=_settings(),
+        received_at=RECEIVED,
+        request_id="req-1",
+        sender="rhapsody",
+    )
 
     archive, sidecar, raw = s3.puts
     assert archive["Bucket"] == "archive-bucket"
@@ -343,6 +400,20 @@ def test_short_path_alias_and_basic_auth_work(running: Any) -> None:
     assert len(s3.puts) == 3
 
 
+def test_second_sender_is_accepted_over_http_and_attributed(running: Any) -> None:
+    port, s3, _ = running
+    status, _, payload = _request(
+        port,
+        "POST",
+        "/prism/ods/clinical-message",
+        json.dumps(_envelope()).encode(),
+        {"Authorization": _token("ApiKey", "healthshare", SECOND_SECRET)},
+    )
+    assert status == 200
+    assert payload["importStatus"]["status"] == "SUCCESS"
+    assert s3.puts[-1]["Metadata"]["intake-sender"] == "healthshare"
+
+
 def test_request_over_the_size_cap_is_refused_without_reading(running: Any) -> None:
     port, s3, _ = running
     connection = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
@@ -405,19 +476,38 @@ def test_settings_from_environment_and_fail_closed_main(monkeypatch: pytest.Monk
         {
             "RAW_BUCKET": "r",
             "ARCHIVE_BUCKET": "a",
-            "INTAKE_SENDER_ID": "rhapsody",
+            "INTAKE_SENDER_IDS": "rhapsody, healthshare",
+            "INTAKE_API_SECRET_RHAPSODY": "k1",
+            "INTAKE_API_SECRET_HEALTHSHARE": "k2",
             "MAX_REQUEST_BYTES": "10",
         }
     )
     assert settings.max_request_bytes == 10
-    assert settings.sender_secret == ""
+    assert settings.senders == {"rhapsody": "k1", "healthshare": "k2"}
+    # Earlier single-sender deployments: INTAKE_SENDER_ID with INTAKE_API_SECRET.
+    legacy = server.settings_from_environment(
+        {
+            "RAW_BUCKET": "r",
+            "ARCHIVE_BUCKET": "a",
+            "INTAKE_SENDER_ID": "rhapsody",
+            "INTAKE_API_SECRET": "k",
+        }
+    )
+    assert legacy.senders == {"rhapsody": "k"}
+    assert server.secret_variable("my-engine") == "INTAKE_API_SECRET_MY_ENGINE"
+
+    # Fail closed: any configured sender without a key stops the service from starting.
     for name, value in {
         "RAW_BUCKET": "r",
         "ARCHIVE_BUCKET": "a",
-        "INTAKE_SENDER_ID": "rhapsody",
+        "INTAKE_SENDER_IDS": "rhapsody,healthshare",
+        "INTAKE_API_SECRET_RHAPSODY": "k1",
     }.items():
         monkeypatch.setenv(name, value)
+    monkeypatch.delenv("INTAKE_API_SECRET_HEALTHSHARE", raising=False)
     monkeypatch.delenv("INTAKE_API_SECRET", raising=False)
+    assert server.main() == 2
+    monkeypatch.delenv("INTAKE_SENDER_IDS")
     assert server.main() == 2
 
 
@@ -429,12 +519,14 @@ def test_ccda_limit_is_separate_from_hl7_limit() -> None:
         clinicalMessageType="CCDA", contents=[{"processedLevel": "RAW", "content": doc}]
     )
     message = server.parse_request(
-        json.dumps(ccda).encode(), settings=_settings(), received_at=RECEIVED
+        json.dumps(ccda).encode(), settings=_settings(), received_at=RECEIVED, sender="rhapsody"
     )
     assert len(message.content) > 512 * 1024  # over the HL7 limit, under the CCDA limit
     hl7 = _envelope(contents=[{"processedLevel": "RAW", "content": doc}])
     with pytest.raises(IntakeError) as raised:
-        server.parse_request(json.dumps(hl7).encode(), settings=_settings(), received_at=RECEIVED)
+        server.parse_request(
+            json.dumps(hl7).encode(), settings=_settings(), received_at=RECEIVED, sender="rhapsody"
+        )
     assert raised.value.status == HTTPStatus.REQUEST_ENTITY_TOO_LARGE
 
 

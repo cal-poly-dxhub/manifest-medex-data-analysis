@@ -108,7 +108,7 @@ for key in \
   hl7_task_cpu hl7_task_memory hl7_workers hl7_receive_batch_size hl7_min_tasks hl7_max_tasks hl7_backlog_target hl7_max_object_mb \
   ccda_task_cpu ccda_task_memory ccda_workers ccda_receive_batch_size ccda_min_tasks ccda_max_tasks ccda_backlog_target ccda_max_object_mb \
   work_hours_min_tasks work_hours_timezone aurora_min_acu aurora_max_acu \
-  enable_intake intake_sender_id intake_source_cidrs intake_certificate_arn intake_max_request_mb \
+  enable_intake intake_sender_ids intake_sender_id intake_source_cidrs intake_certificate_arn intake_max_request_mb \
   intake_task_cpu intake_task_memory intake_min_tasks intake_max_tasks intake_archive_retention_days; do
   value="$(cfg "$key")"
   if [[ -n "$value" ]]; then

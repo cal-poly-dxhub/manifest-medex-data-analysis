@@ -17,7 +17,7 @@ public IP and its security group admits only the internal load balancer, which i
 only the configured sender networks over HTTPS. Logs never contain request bodies, envelope
 fields, or credentials.
 
-Authentication note: the per-sender API key is a deliberate, documented decision made at the
+Authentication note: the per-sender API keys are a deliberate, documented decision made at the
 customer's request so existing Prism senders need no change. Mutual TLS is the recommended
 upgrade. Without a configured key the service rejects every request (fail closed).
 """
@@ -38,6 +38,7 @@ import sys
 import threading
 import time
 import uuid
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from http import HTTPStatus
@@ -83,8 +84,8 @@ class IntakeError(Exception):
 class IntakeSettings:
     raw_bucket: str
     archive_bucket: str
-    sender_id: str
-    sender_secret: str
+    # Sender id -> API key secret. Each configured sender has its own key.
+    senders: Mapping[str, str]
     max_request_bytes: int
     max_hl7_object_bytes: int = MAX_OBJECT_BYTES_DEFAULT
     max_ccda_object_bytes: int = MAX_OBJECT_BYTES_DEFAULT
@@ -132,8 +133,13 @@ class AcceptedMessage:
 
 
 def authenticate(header: str | None, settings: IntakeSettings) -> str | None:
-    """Return the sender id for a valid ApiKey/Basic credential, else None (constant time)."""
-    if not header or not settings.sender_secret:
+    """Return the sender id for a valid ApiKey/Basic credential, else None.
+
+    Every configured sender is compared in constant time, so response timing reveals neither
+    which sender ids exist nor how much of a secret matched. A sender with an empty secret
+    never authenticates.
+    """
+    if not header or not settings.senders:
         return None
     scheme, _, token = header.strip().partition(" ")
     if scheme.lower() not in ("apikey", "basic") or not token:
@@ -145,9 +151,13 @@ def authenticate(header: str | None, settings: IntakeSettings) -> str | None:
     sender, separator, secret = decoded.partition(":")
     if not separator:
         return None
-    sender_ok = hmac.compare_digest(sender.encode(), settings.sender_id.encode())
-    secret_ok = hmac.compare_digest(secret.encode(), settings.sender_secret.encode())
-    return settings.sender_id if sender_ok and secret_ok else None
+    matched: str | None = None
+    for sender_id, sender_secret in settings.senders.items():
+        sender_ok = hmac.compare_digest(sender.encode(), sender_id.encode())
+        secret_ok = hmac.compare_digest(secret.encode(), sender_secret.encode())
+        if sender_ok and secret_ok and sender_secret:
+            matched = sender_id
+    return matched
 
 
 def _require_string(envelope: dict[str, Any], name: str) -> str:
@@ -215,7 +225,7 @@ def _decode_content(item: dict[str, Any], max_bytes: int) -> bytes:
 
 
 def parse_request(
-    body: bytes, *, settings: IntakeSettings, received_at: datetime
+    body: bytes, *, settings: IntakeSettings, received_at: datetime, sender: str
 ) -> AcceptedMessage:
     """Validate one intake request and return what to store; raise IntakeError otherwise."""
     try:
@@ -258,7 +268,7 @@ def parse_request(
     ]
     sidecar["selectedContentIndex"] = index
     sidecar["intakeReceivedAt"] = received_at.isoformat().replace("+00:00", "Z")
-    sidecar["intakeSender"] = settings.sender_id
+    sidecar["intakeSender"] = sender
     return AcceptedMessage(
         raw_key=f"incoming/{relative}.{extension}",
         envelope_key=f"envelopes/{relative}.json",
@@ -277,6 +287,7 @@ def store(
     settings: IntakeSettings,
     received_at: datetime,
     request_id: str,
+    sender: str,
 ) -> None:
     """Archive the request, write the envelope sidecar, then the message (order matters)."""
     s3.put_object(
@@ -291,7 +302,7 @@ def store(
         Body=json.dumps(message.envelope, separators=(",", ":"), sort_keys=True).encode(),
         ContentType="application/json",
     )
-    metadata = {"intake-sender": settings.sender_id}
+    metadata = {"intake-sender": sender}
     if sidecar.get("VersionId"):
         metadata["envelope-version-id"] = str(sidecar["VersionId"])
     else:
@@ -403,7 +414,9 @@ def make_handler(settings: IntakeSettings, s3: S3Writer, budget: ByteBudget) -> 
             received_at = datetime.now(UTC)
             request_id = str(uuid.uuid4())
             try:
-                message = parse_request(body, settings=settings, received_at=received_at)
+                message = parse_request(
+                    body, settings=settings, received_at=received_at, sender=sender
+                )
             except IntakeError as error:
                 _log("intake_rejected", status=int(error.status), bytes=length, sender=sender)
                 self._reject(error.status, error.message)
@@ -416,6 +429,7 @@ def make_handler(settings: IntakeSettings, s3: S3Writer, budget: ByteBudget) -> 
                     settings=settings,
                     received_at=received_at,
                     request_id=request_id,
+                    sender=sender,
                 )
             except Exception as error:
                 # Storage failures are retryable by the sender; nothing was acknowledged.
@@ -446,13 +460,26 @@ def make_handler(settings: IntakeSettings, s3: S3Writer, budget: ByteBudget) -> 
     return IntakeHandler
 
 
-def settings_from_environment(environ: dict[str, str]) -> IntakeSettings:
-    secret_payload = environ.get("INTAKE_API_SECRET", "")
+def secret_variable(sender_id: str) -> str:
+    """Environment variable that carries one sender's API key (e.g. INTAKE_API_SECRET_RHAPSODY)."""
+    return "INTAKE_API_SECRET_" + sender_id.upper().replace("-", "_")
+
+
+def sender_ids_from_environment(environ: Mapping[str, str]) -> tuple[str, ...]:
+    raw = environ.get("INTAKE_SENDER_IDS") or environ.get("INTAKE_SENDER_ID", "")
+    return tuple(dict.fromkeys(item.strip() for item in raw.split(",") if item.strip()))
+
+
+def settings_from_environment(environ: Mapping[str, str]) -> IntakeSettings:
+    sender_ids = sender_ids_from_environment(environ)
+    senders = {sender_id: environ.get(secret_variable(sender_id), "") for sender_id in sender_ids}
+    # Single-sender deployments from earlier versions inject the key as INTAKE_API_SECRET.
+    if len(sender_ids) == 1 and not senders[sender_ids[0]]:
+        senders[sender_ids[0]] = environ.get("INTAKE_API_SECRET", "")
     return IntakeSettings(
         raw_bucket=environ["RAW_BUCKET"],
         archive_bucket=environ["ARCHIVE_BUCKET"],
-        sender_id=environ["INTAKE_SENDER_ID"],
-        sender_secret=secret_payload,
+        senders=senders,
         max_request_bytes=int(environ.get("MAX_REQUEST_BYTES", str(75 * 1024 * 1024))),
         max_hl7_object_bytes=int(
             environ.get("MAX_HL7_OBJECT_BYTES", str(MAX_OBJECT_BYTES_DEFAULT))
@@ -466,9 +493,11 @@ def settings_from_environment(environ: dict[str, str]) -> IntakeSettings:
 def main() -> int:
     logging.basicConfig(level=logging.INFO, format="%(message)s")
     settings = settings_from_environment(dict(os.environ))
-    if not settings.sender_secret:
-        # Fail closed: without a key the service would accept nobody, so refuse to start.
-        _log("intake_config_invalid", reason="INTAKE_API_SECRET is not set")
+    missing = [sender for sender, secret in settings.senders.items() if not secret]
+    if not settings.senders or missing:
+        # Fail closed: a sender without a key could never authenticate, so a missing key is
+        # a deployment error. Refuse to start rather than run with a partial sender list.
+        _log("intake_config_invalid", reason="sender API key not set", senders=missing)
         return 2
     import boto3  # type: ignore[import-not-found]
 
@@ -487,7 +516,7 @@ def main() -> int:
 
     signal.signal(signal.SIGTERM, stop)
     signal.signal(signal.SIGINT, stop)
-    _log("intake_started", sender=settings.sender_id)
+    _log("intake_started", senders=sorted(settings.senders))
     server.serve_forever()
     server.server_close()
     return 0

@@ -14,6 +14,7 @@ from aws_cdk import (
     CfnResource,
     Duration,
     Environment,
+    Fn,
     ILocalBundling,
     RemovalPolicy,
     Stack,
@@ -50,6 +51,7 @@ from aws_cdk import aws_secretsmanager as secretsmanager
 from aws_cdk import aws_sqs as sqs
 from cdk_nag import NagSuppressions
 from constructs import Construct
+from intake.server import secret_variable as intake_secret_variable
 from src.ccda_parser import PARSER_VERSION as CCDA_PARSER_VERSION
 from src.config import AppConfig, DeploymentEnvironment, IngestionLaneConfig
 from src.parser import PARSER_VERSION as HL7_PARSER_VERSION
@@ -2360,32 +2362,39 @@ class DataQualityStack(Stack):
             ],
             versioned=True,
         )
-        self.intake_secret = secretsmanager.Secret(
-            self,
-            "IntakeApiKey",
-            secret_name=f"{self.stack_prefix}/intake/{config.intake_sender_id}",
-            description="API key for the clinical message intake sender (ApiKey/Basic id:secret)",
-            encryption_key=self.encryption_key,
-            generate_secret_string=secretsmanager.SecretStringGenerator(
-                secret_string_template=self.to_json_string({"id": config.intake_sender_id}),
-                generate_string_key="secret",
-                exclude_punctuation=True,
-                password_length=48,
-            ),
-            removal_policy=RemovalPolicy.RETAIN,
-        )
-        NagSuppressions.add_resource_suppressions(
-            self.intake_secret,
-            [
-                {
-                    "id": "AwsSolutions-SMG4",
-                    "reason": (
-                        "The sender stores this key in its own configuration, so rotation is a "
-                        "coordinated manual step with the sender (documented in DEPLOYMENT.md)."
-                    ),
-                }
-            ],
-        )
+        # One API key per sender, so each can be rotated or revoked on its own.
+        self.intake_secrets: dict[str, secretsmanager.Secret] = {}
+        for sender in config.intake_sender_ids:
+            secret = secretsmanager.Secret(
+                self,
+                "IntakeApiKey" + "".join(part.capitalize() for part in sender.split("-")),
+                secret_name=f"{self.stack_prefix}/intake/senders/{sender}",
+                description=(
+                    f"API key for clinical message intake sender {sender} (ApiKey/Basic id:secret)"
+                ),
+                encryption_key=self.encryption_key,
+                generate_secret_string=secretsmanager.SecretStringGenerator(
+                    secret_string_template=self.to_json_string({"id": sender}),
+                    generate_string_key="secret",
+                    exclude_punctuation=True,
+                    password_length=48,
+                ),
+                removal_policy=RemovalPolicy.RETAIN,
+            )
+            NagSuppressions.add_resource_suppressions(
+                secret,
+                [
+                    {
+                        "id": "AwsSolutions-SMG4",
+                        "reason": (
+                            "Each sender stores its key in its own configuration, so rotation "
+                            "is a coordinated manual step with that sender (documented in "
+                            "DEPLOYMENT.md)."
+                        ),
+                    }
+                ],
+            )
+            self.intake_secrets[sender] = secret
 
         self.intake_load_balancer_security_group = ec2.SecurityGroup(
             self,
@@ -2486,7 +2495,7 @@ class DataQualityStack(Stack):
             environment={
                 "ARCHIVE_BUCKET": self.intake_archive_bucket.bucket_name,
                 "AWS_REGION": self.region,
-                "INTAKE_SENDER_ID": config.intake_sender_id,
+                "INTAKE_SENDER_IDS": ",".join(config.intake_sender_ids),
                 "MAX_CCDA_OBJECT_BYTES": str(config.ccda.max_object_mb * 1024 * 1024),
                 "MAX_HL7_OBJECT_BYTES": str(config.hl7.max_object_mb * 1024 * 1024),
                 # Total request bytes held in memory at once; extra requests wait, then 503.
@@ -2496,7 +2505,8 @@ class DataQualityStack(Stack):
                 "RAW_BUCKET": self.raw_bucket.bucket_name,
             },
             secrets={
-                "INTAKE_API_SECRET": ecs.Secret.from_secrets_manager(self.intake_secret, "secret"),
+                intake_secret_variable(sender): ecs.Secret.from_secrets_manager(secret, "secret")
+                for sender, secret in self.intake_secrets.items()
             },
         )
         service = ecs.FargateService(
@@ -2641,7 +2651,11 @@ class DataQualityStack(Stack):
         }
         if self.config.enable_intake:
             outputs["IntakeLoadBalancerDnsName"] = self.intake_load_balancer.load_balancer_dns_name
-            outputs["IntakeApiKeySecretArn"] = self.intake_secret.secret_arn
+            # "<sender>=<secret ARN>,..." so each sender's key can be looked up by name.
+            outputs["IntakeApiKeySecretArns"] = Fn.join(
+                ",",
+                [f"{sender}={secret.secret_arn}" for sender, secret in self.intake_secrets.items()],
+            )
             outputs["IntakeArchiveBucketName"] = self.intake_archive_bucket.bucket_name
         for output_id, value in outputs.items():
             CfnOutput(self, output_id, value=value)
