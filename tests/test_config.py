@@ -238,16 +238,17 @@ def test_ingestion_and_aurora_defaults_are_production_sized_in_every_environment
         config = AppConfig.from_context(App(context={"environment": environment}).node)
         assert (config.hl7.task_cpu, config.hl7.task_memory) == (1024, 2048)
         assert (config.hl7.workers, config.hl7.receive_batch_size) == (8, 10)
-        assert (config.hl7.min_tasks, config.hl7.max_tasks) == (2, 10)
+        assert (config.hl7.min_tasks, config.hl7.max_tasks) == (2, 20)
         assert config.hl7.backlog_target == 1000
         assert (config.ccda.task_cpu, config.ccda.task_memory) == (1024, 8192)
         assert (config.hl7.max_object_mb, config.ccda.max_object_mb) == (512, 110)
         assert (config.intake_max_request_mb, config.intake_task_memory) == (150, 4096)
         assert (config.ccda.workers, config.ccda.receive_batch_size) == (4, 1)
-        assert (config.ccda.min_tasks, config.ccda.max_tasks) == (2, 10)
-        assert config.ccda.backlog_target == 200
+        assert (config.ccda.min_tasks, config.ccda.max_tasks) == (2, 20)
+        assert config.ccda.backlog_target == 50
+        assert (config.hl7.cpu_target, config.ccda.cpu_target) == (70, 70)
         assert (config.aurora_min_acu, config.aurora_max_acu) == (2.0, 16.0)
-        assert config.work_hours_min_tasks is None
+        assert config.work_hours_min_tasks == 4
         assert config.worker_image_digest is None
 
 
@@ -256,7 +257,7 @@ def test_lane_and_aurora_overrides_are_read_from_context() -> None:
     app = App(
         context={
             "hl7_workers": "12",
-            "hl7_max_tasks": "20",
+            "hl7_max_tasks": "25",
             "ccda_task_memory": "8192",
             "ccda_backlog_target": "100",
             "work_hours_min_tasks": "4",
@@ -268,7 +269,7 @@ def test_lane_and_aurora_overrides_are_read_from_context() -> None:
     )
     config = AppConfig.from_context(app.node)
     assert config.hl7.workers == 12
-    assert config.hl7.max_tasks == 20
+    assert config.hl7.max_tasks == 25
     assert config.hl7.task_memory == 2048
     assert config.ccda.task_memory == 8192
     assert config.ccda.backlog_target == 100
@@ -289,7 +290,7 @@ def test_lane_and_aurora_overrides_are_read_from_context() -> None:
         ({"hl7_workers": "many"}, "Invalid integer context value"),
         ({"aurora_min_acu": "8", "aurora_max_acu": "4"}, "must not exceed aurora_max_acu"),
         ({"aurora_max_acu": "16.3"}, "multiple of 0.5 ACU"),
-        ({"work_hours_min_tasks": "11"}, "work_hours_min_tasks must be between"),
+        ({"work_hours_min_tasks": "21"}, "work_hours_min_tasks must be between"),
         ({"work_hours_timezone": "Mars/Olympus"}, "Unknown work_hours_timezone"),
         ({"worker_image_digest": "latest"}, "String should match pattern"),
     ],
@@ -335,3 +336,35 @@ def test_intake_parse_threads_default_to_three_per_vcpu() -> None:
     assert threads(intake_parse_threads=4, intake_store_threads=32) == (4, 32)
     with pytest.raises(ValidationError):
         threads(intake_parse_threads=0)
+
+
+def test_work_hours_scaling_is_on_by_default_and_can_be_turned_off() -> None:
+    def tasks(value: object) -> int | None:
+        context = {} if value is None else {"work_hours_min_tasks": value}
+        return AppConfig.from_context(App(context=context).node).work_hours_min_tasks
+
+    assert tasks(None) == 4
+    assert tasks("") == 4
+    assert tasks("6") == 6
+    assert tasks("0") is None
+
+
+def test_ingestion_queue_age_alarm_targets_five_minutes() -> None:
+    from aws_cdk.assertions import Template
+    from src.stack import DataQualityStack
+
+    config = AppConfig(
+        project_name="manifest-medex-data-quality", environment=DeploymentEnvironment.DEV
+    )
+    template = Template.from_stack(DataQualityStack(App(), "S", config=config))
+    alarms = {
+        a["Properties"]["AlarmDescription"]: a["Properties"]
+        for a in template.find_resources("AWS::CloudWatch::Alarm").values()
+        if a["Properties"].get("MetricName") == "ApproximateAgeOfOldestMessage"
+        and not a["Properties"].get("AlarmActions")
+    }
+    lanes = {d.split()[0]: p for d, p in alarms.items()}
+    for lane in ("HL7", "CCDA"):
+        alarm = lanes[lane]
+        assert (alarm["Threshold"], alarm["Period"], alarm["EvaluationPeriods"]) == (300, 60, 5)
+    assert lanes["REINDEX"]["Threshold"] == 900

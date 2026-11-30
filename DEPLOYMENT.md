@@ -313,15 +313,16 @@ Configuration is supplied through CDK context. Defaults are defined in `cdk.json
 | `dashboard_principal_arn` | Exact same-account IAM role receiving read-only dashboard data access | unset |
 | `hl7_task_cpu`, `hl7_task_memory` | HL7 worker Fargate task size (CPU units / MiB) | `1024`, `2048` |
 | `hl7_workers`, `hl7_receive_batch_size` | HL7 worker processes per task; messages per receive (1–10) | `8`, `10` |
-| `hl7_min_tasks`, `hl7_max_tasks` | HL7 service scaling bounds | `2`, `10` |
+| `hl7_min_tasks`, `hl7_max_tasks` | HL7 service scaling bounds | `2`, `20` |
 | `hl7_backlog_target` | HL7 visible messages per running task that target tracking aims for | `1000` |
 | `ccda_task_cpu`, `ccda_task_memory` | CCDA worker Fargate task size | `1024`, `8192` |
 | `hl7_max_object_mb`, `ccda_max_object_mb` | Largest raw file each lane accepts (MiB). HL7 is streamed in chunks; CCDA must fit the task memory | `512`, `110` |
 | `enable_intake` and `intake_*` | Optional message intake API (see "Optional: message intake API"); request cap `intake_max_request_mb` | off; `150` MB, 1 vCPU / 4 GB, 2–15 tasks (scales on CPU); per task 3 parse threads per vCPU (`intake_parse_threads`) and 16 S3 write threads (`intake_store_threads`) |
 | `ccda_workers`, `ccda_receive_batch_size` | CCDA worker processes per task; messages per receive | `4`, `1` |
-| `ccda_min_tasks`, `ccda_max_tasks` | CCDA service scaling bounds | `2`, `10` |
-| `ccda_backlog_target` | CCDA visible messages per running task | `200` |
-| `work_hours_min_tasks` | Weekday 07:45–17:30 minimum task count for both services; blank disables scheduled scaling | unset (off) |
+| `ccda_min_tasks`, `ccda_max_tasks` | CCDA service scaling bounds | `2`, `20` |
+| `ccda_backlog_target` | CCDA visible messages per running task | `50` |
+| `hl7_cpu_target`, `ccda_cpu_target` | Average task CPU (%) for the second target tracking policy | `70` |
+| `work_hours_min_tasks` | Weekday 08:00–17:00 minimum task count for both services (outside those hours: `*_min_tasks`); `0` disables it | `4` |
 | `work_hours_timezone` | IANA time zone for the work-hours schedule | `America/Los_Angeles` |
 | `aurora_min_acu`, `aurora_max_acu` | Aurora Serverless v2 capacity range, multiples of 0.5 | `2`, `16` |
 | `worker_image_digest` | Worker image digest; set by `deploy.sh`, never by hand | set by `deploy.sh` |
@@ -520,7 +521,7 @@ Requirements and behavior to plan around:
 | Filenames | Free-form, but keep them non-identifying. Facility, message type, and MSH-7 date in the name are fine and useful for browsing. |
 | Ordering | Not guaranteed. Objects are processed by parallel consumers from a standard queue, so arrival order is not preserved. This does not affect counts or report results. |
 | Re-uploads | Safe under the same key. Document identity is derived from bucket, key, and content, so re-dropping an unchanged file updates rather than duplicates. A *changed* body produces a new document, and the same content under a *different* key is a separate document. |
-| Throughput | Ingestion runs on ECS workers that scale with the queue backlog (2–10 tasks per format by default; see README "Ingestion workers"). For multi-million-object backfills, upload in batches and watch the queue-age and DLQ alarms rather than dropping everything at once; the queue absorbs bursts but end-to-end latency grows with backlog. |
+| Throughput | Ingestion runs on ECS workers that scale with the queue backlog (2–20 tasks per format by default, 4 minimum on weekdays 08:00–17:00 Pacific; see README "Ingestion workers"). For multi-million-object backfills, upload in batches and watch the queue-age and DLQ alarms rather than dropping everything at once; the queue absorbs bursts but end-to-end latency grows with backlog. |
 | Size | Objects over the lane limit (**HL7 512 MiB, CCDA 110 MiB**, configurable) are rejected (`failureCategory: object_too_large`; the error record includes `objectBytes` and `maxObjectBytes`) and reach the DLQ after five attempts. HL7 batches of any message count are processed in 500-message chunks, so there is no need to split them. One file is still handled by one worker, so many medium files finish sooner than one huge file. CCDAs up to ~100 MB, and files with several concatenated CCDAs, are supported. |
 | S3 console folders | Creating a "folder" in the S3 console adds a zero-byte key ending in `/`. Workers recognize these and skip them (logged as `record_skipped`, `reason: folder_marker`); they never reach the DLQ. |
 

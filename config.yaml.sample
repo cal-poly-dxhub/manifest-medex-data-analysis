@@ -77,8 +77,9 @@ hl7_task_memory:           # default 2048
 hl7_workers:               # worker processes per task, default 8
 hl7_receive_batch_size:    # messages per receive (1-10), default 10
 hl7_min_tasks:             # default 2
-hl7_max_tasks:             # default 10
+hl7_max_tasks:             # default 20
 hl7_backlog_target:        # visible messages per task to scale toward, default 1000
+hl7_cpu_target:            # average task CPU % for the second scaling policy, default 70
 hl7_max_object_mb:         # largest HL7 file in MiB, default 512 (streamed in 500-message chunks)
 
 ccda_task_cpu:             # default 1024
@@ -86,13 +87,14 @@ ccda_task_memory:          # default 8192 (a ~100 MB CCDA needs ~2 GB while pars
 ccda_workers:              # default 4
 ccda_receive_batch_size:   # default 1
 ccda_min_tasks:            # default 2
-ccda_max_tasks:            # default 10
-ccda_backlog_target:       # default 200
+ccda_max_tasks:            # default 20
+ccda_backlog_target:       # default 50
+ccda_cpu_target:           # default 70
 ccda_max_object_mb:        # largest CCDA file in MiB, default 110
 
-# Scheduled work-hours scaling (off by default). When set, both services keep at least
-# this many tasks on weekdays 07:45-17:30 in work_hours_timezone. Must lie within each
-# lane's min/max.
+# Work-hours scaling: both services keep at least this many tasks on weekdays
+# 08:00-17:00 in work_hours_timezone (otherwise each lane's min_tasks). Default 4;
+# 0 turns it off. Must lie within each lane's min/max.
 work_hours_min_tasks:
 work_hours_timezone:       # IANA name, default America/Los_Angeles
 

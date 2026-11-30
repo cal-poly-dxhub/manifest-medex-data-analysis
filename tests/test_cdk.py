@@ -306,18 +306,27 @@ def test_worker_scaling_tracks_backlog_per_task_within_lane_bounds() -> None:
     _, _, template = build_stack()
     targets = template.find_resources("AWS::ApplicationAutoScaling::ScalableTarget")
     assert len(targets) == 2
+    assert sorted(t["Properties"]["MaxCapacity"] for t in targets.values()) == [20, 20]
     for target in targets.values():
         properties = target["Properties"]
         assert properties["ScalableDimension"] == "ecs:service:DesiredCount"
-        assert (properties["MinCapacity"], properties["MaxCapacity"]) == (2, 10)
-        # Scheduled work-hours scaling is off by default.
-        assert "ScheduledActions" not in properties
+        assert properties["MinCapacity"] == 2
+        # Work-hours scaling is on by default (see the dedicated test).
+        assert len(properties["ScheduledActions"]) == 2
 
     policies = template.find_resources("AWS::ApplicationAutoScaling::ScalingPolicy")
-    assert len(policies) == 2
+    # Per lane: backlog-per-task and CPU target tracking only (no step scaling).
+    assert len(policies) == 4
+    assert {p["Properties"]["PolicyType"] for p in policies.values()} == {"TargetTrackingScaling"}
+    backlog_policies = [
+        p["Properties"]
+        for p in policies.values()
+        if "CustomizedMetricSpecification"
+        in p["Properties"].get("TargetTrackingScalingPolicyConfiguration", {})
+    ]
+    assert len(backlog_policies) == 2
     targets_by_queue: dict[str, float] = {}
-    for policy in policies.values():
-        properties = policy["Properties"]
+    for properties in backlog_policies:
         assert properties["PolicyType"] == "TargetTrackingScaling"
         configuration = properties["TargetTrackingScalingPolicyConfiguration"]
         assert configuration["ScaleOutCooldown"] == 60
@@ -333,23 +342,29 @@ def test_worker_scaling_tracks_backlog_per_task_within_lane_bounds() -> None:
         assert tasks["MetricName"] == "RunningTaskCount"
         queue = "Hl7Queue" if "Hl7Queue" in json.dumps(visible) else "CcdaQueue"
         targets_by_queue[queue] = configuration["TargetValue"]
-    assert targets_by_queue == {"Hl7Queue": 1000, "CcdaQueue": 200}
+    assert targets_by_queue == {"Hl7Queue": 1000, "CcdaQueue": 50}
+
+    cpu = [
+        p["Properties"]["TargetTrackingScalingPolicyConfiguration"]
+        for p in policies.values()
+        if "PredefinedMetricSpecification"
+        in p["Properties"].get("TargetTrackingScalingPolicyConfiguration", {})
+    ]
+    assert [c["PredefinedMetricSpecification"]["PredefinedMetricType"] for c in cpu] == [
+        "ECSServiceAverageCPUUtilization"
+    ] * 2
+    assert {c["TargetValue"] for c in cpu} == {70}
+    assert {(c["ScaleOutCooldown"], c["ScaleInCooldown"]) for c in cpu} == {(60, 300)}
 
 
 def test_work_hours_scaling_adds_weekday_scheduled_minimums() -> None:
-    app = App()
-    config = AppConfig(
-        project_name="manifest-medex-data-quality",
-        environment=DeploymentEnvironment.DEV,
-        work_hours_min_tasks=4,
-    )
-    template = Template.from_stack(DataQualityStack(app, "TestStack", config=config))
+    _, _, template = build_stack()  # on by default: 4 tasks, 08:00-17:00 Pacific
     for target in template.find_resources("AWS::ApplicationAutoScaling::ScalableTarget").values():
         actions = {
             action["Schedule"]: action for action in target["Properties"]["ScheduledActions"]
         }
-        start = actions["cron(45 7 ? * MON-FRI *)"]
-        end = actions["cron(30 17 ? * MON-FRI *)"]
+        start = actions["cron(0 8 ? * MON-FRI *)"]
+        end = actions["cron(0 17 ? * MON-FRI *)"]
         assert start["ScalableTargetAction"]["MinCapacity"] == 4
         assert end["ScalableTargetAction"]["MinCapacity"] == 2
         assert start["Timezone"] == "America/Los_Angeles"
@@ -364,8 +379,8 @@ def test_worker_alarms_cover_max_tasks_and_aurora_capacity() -> None:
         if alarm["Properties"].get("MetricName") == "RunningTaskCount"
     ]
     assert len(at_max) == 2
+    assert sorted(alarm["Threshold"] for alarm in at_max) == [20, 20]  # CCDA, HL7 maximums
     for alarm in at_max:
-        assert alarm["Threshold"] == 10
         assert alarm["ComparisonOperator"] == "GreaterThanOrEqualToThreshold"
         assert alarm["EvaluationPeriods"] == 3
 

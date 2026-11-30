@@ -1280,18 +1280,37 @@ class DataQualityStack(Stack):
                 )
             ),
         )
+        # Second target tracking policy on CPU. With several policies, ECS scales out when
+        # any asks for more tasks and scales in only when all of them agree.
+        appscaling.CfnScalingPolicy(
+            self,
+            f"{construct_id}WorkerCpuScalingPolicy",
+            policy_name=f"{self.stack_prefix}-{construct_id.lower()}-cpu",
+            policy_type="TargetTrackingScaling",
+            scaling_target_id=target.scalable_target_id,
+            target_tracking_scaling_policy_configuration=(
+                appscaling.CfnScalingPolicy.TargetTrackingScalingPolicyConfigurationProperty(
+                    target_value=lane.cpu_target,
+                    scale_out_cooldown=60,
+                    scale_in_cooldown=300,
+                    predefined_metric_specification=appscaling.CfnScalingPolicy.PredefinedMetricSpecificationProperty(
+                        predefined_metric_type="ECSServiceAverageCPUUtilization"
+                    ),
+                )
+            ),
+        )
         work_hours_min = self.config.work_hours_min_tasks
         if work_hours_min is not None:
             time_zone = TimeZone.of(self.config.work_hours_timezone)
             target.scale_on_schedule(
                 "WorkHoursStart",
-                schedule=appscaling.Schedule.cron(minute="45", hour="7", week_day="MON-FRI"),
+                schedule=appscaling.Schedule.cron(minute="0", hour="8", week_day="MON-FRI"),
                 min_capacity=work_hours_min,
                 time_zone=time_zone,
             )
             target.scale_on_schedule(
                 "WorkHoursEnd",
-                schedule=appscaling.Schedule.cron(minute="30", hour="17", week_day="MON-FRI"),
+                schedule=appscaling.Schedule.cron(minute="0", hour="17", week_day="MON-FRI"),
                 min_capacity=lane.min_tasks,
                 time_zone=time_zone,
             )

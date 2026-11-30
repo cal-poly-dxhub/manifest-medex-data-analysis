@@ -93,6 +93,10 @@ class IngestionLaneConfig(BaseModel):
     # Target tracking keeps (visible messages / running tasks) near this value. Derived from
     # measured per-task throughput x acceptable queue delay (about 1-2 minutes).
     backlog_target: int = Field(ge=1, le=100_000)
+    # Second target tracking policy: average CPU across the lane's tasks. Catches load the
+    # message count misses (a few very large documents) and keeps tasks from scaling in
+    # while they are still busy. Scale-in happens only when every policy agrees.
+    cpu_target: int = Field(default=70, ge=10, le=95)
     # Largest raw file this lane accepts. The whole file is parsed in memory, so the limit
     # must fit the task: CCDA peaks at roughly 18-20x the file size per document in flight.
     max_object_mb: int = Field(default=50, ge=1, le=1024)
@@ -119,7 +123,10 @@ HL7_LANE_DEFAULTS = IngestionLaneConfig(
     workers=8,
     receive_batch_size=10,
     min_tasks=2,
-    max_tasks=10,
+    # 20: safety headroom above the ~4 tasks the busiest hour needs (load-tested to 15).
+    # Throughput beyond ~10 tasks also depends on the OpenSearch indexing OCU cap
+    # (doc/SIZING.md).
+    max_tasks=20,
     backlog_target=1000,
     # Large HL7 batches are streamed and processed 500 messages at a time, so memory does
     # not grow with the file; the limit bounds processing time, not memory.
@@ -127,14 +134,18 @@ HL7_LANE_DEFAULTS = IngestionLaneConfig(
 )
 CCDA_LANE_DEFAULTS = IngestionLaneConfig(
     task_cpu=1024,
-    # 8 GB: MX sends 20-30 MB CCDAs routinely and up to ~100 MB longitudinal CCDAs (about
-    # 2 GB each while parsing), so four in flight at once must still fit.
+    # 8 GB: MX sends 20-30 MB CCDAs routinely and up to ~100 MB longitudinal CCDAs (~1.6 GB
+    # each inside a worker, measured in doc/SIZING.md), so four in flight at once still fit.
     task_memory=8192,
     workers=4,
     receive_batch_size=1,
     min_tasks=2,
-    max_tasks=10,
-    backlog_target=200,
+    # 20: CCDA is CPU-bound (~4-5 MB of document per second per task) and MX's average size
+    # is unknown, so keep headroom for 20-30 MB documents (load-tested to 10).
+    max_tasks=20,
+    # Large CCDAs take seconds each, so a smaller backlog per task already means minutes of
+    # queued work (20-30 MB documents: ~50 per task is about 2 minutes).
+    backlog_target=50,
     max_object_mb=110,
 )
 _LANE_KEYS = (
@@ -145,6 +156,7 @@ _LANE_KEYS = (
     "min_tasks",
     "max_tasks",
     "backlog_target",
+    "cpu_target",
     "max_object_mb",
 )
 
@@ -169,6 +181,14 @@ def _context_list(value: object) -> tuple[str, ...]:
         return tuple(item.strip() for item in value.split(",") if item.strip())
     msg = f"Invalid list context value: {value!r}"
     raise ValueError(msg)
+
+
+def _work_hours_min(value: object) -> int | None:
+    """Blank means the default (4); 0 turns work-hours scaling off."""
+    if value in (None, ""):
+        return 4
+    tasks = _context_int(value, default=4)
+    return tasks or None
 
 
 class DeploymentEnvironment(StrEnum):
@@ -217,9 +237,10 @@ class AppConfig(BaseModel):
     worker_image_digest: str | None = Field(default=None, pattern=r"^sha256:[0-9a-f]{64}$")
     hl7: IngestionLaneConfig = HL7_LANE_DEFAULTS
     ccda: IngestionLaneConfig = CCDA_LANE_DEFAULTS
-    # Optional scheduled scaling: raise both services' minimum task count on weekdays
-    # 07:45-17:30 in work_hours_timezone so capacity is ready before the morning ramp.
-    work_hours_min_tasks: int | None = Field(default=None, ge=1, le=50)
+    # Scheduled scaling: both services keep at least this many tasks on weekdays 08:00-17:00
+    # in work_hours_timezone (MX works California hours), so the daytime peak never waits
+    # for scale-out. Outside those hours the lane's min_tasks applies. 0 disables it.
+    work_hours_min_tasks: int | None = Field(default=4, ge=1, le=50)
     work_hours_timezone: str = Field(
         default="America/Los_Angeles", pattern=r"^[A-Za-z_]+/[A-Za-z_]+$"
     )
@@ -470,11 +491,7 @@ class AppConfig(BaseModel):
             ),
             hl7=_lane_from_context(node, "hl7", HL7_LANE_DEFAULTS),
             ccda=_lane_from_context(node, "ccda", CCDA_LANE_DEFAULTS),
-            work_hours_min_tasks=(
-                _context_int(value, default=0)
-                if (value := node.try_get_context("work_hours_min_tasks")) not in (None, "")
-                else None
-            ),
+            work_hours_min_tasks=_work_hours_min(node.try_get_context("work_hours_min_tasks")),
             work_hours_timezone=str(
                 node.try_get_context("work_hours_timezone") or "America/Los_Angeles"
             ),
