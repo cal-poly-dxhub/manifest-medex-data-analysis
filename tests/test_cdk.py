@@ -1995,6 +1995,25 @@ def test_ingestion_workers_may_read_their_lane_envelopes() -> None:
     assert "envelopes/ccda/*" in rendered
 
 
+def test_intake_scales_between_two_and_fifteen_tasks_on_cpu() -> None:
+    template = _build_intake_stack()
+    targets = [
+        t["Properties"]
+        for t in template.find_resources("AWS::ApplicationAutoScaling::ScalableTarget").values()
+        if "IntakeService" in json.dumps(t["Properties"]["ResourceId"])
+    ]
+    assert [(t["MinCapacity"], t["MaxCapacity"]) for t in targets] == [(2, 15)]
+    policies = [
+        p["Properties"]["TargetTrackingScalingPolicyConfiguration"]
+        for k, p in template.find_resources("AWS::ApplicationAutoScaling::ScalingPolicy").items()
+        if k.startswith("IntakeService")
+    ]
+    assert [p["PredefinedMetricSpecification"]["PredefinedMetricType"] for p in policies] == [
+        "ECSServiceAverageCPUUtilization"
+    ]
+    assert policies[0]["TargetValue"] == 60
+
+
 def test_intake_stack_passes_cdk_nag() -> None:
     app = App()
     config = AppConfig(

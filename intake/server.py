@@ -499,7 +499,7 @@ def settings_from_environment(environ: Mapping[str, str]) -> IntakeSettings:
         raw_bucket=environ["RAW_BUCKET"],
         archive_bucket=environ["ARCHIVE_BUCKET"],
         senders=senders,
-        max_request_bytes=int(environ.get("MAX_REQUEST_BYTES", str(75 * 1024 * 1024))),
+        max_request_bytes=int(environ.get("MAX_REQUEST_BYTES", str(150 * 1024 * 1024))),
         max_hl7_object_bytes=int(
             environ.get("MAX_HL7_OBJECT_BYTES", str(MAX_OBJECT_BYTES_DEFAULT))
         ),

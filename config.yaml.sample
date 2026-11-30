@@ -114,5 +114,5 @@ intake_max_request_mb:              # largest accepted request, default 150 (a ~
 intake_task_cpu:                    # default 1024
 intake_task_memory:                 # default 4096
 intake_min_tasks:                   # default 2
-intake_max_tasks:                   # default 4
+intake_max_tasks:                   # default 15
 intake_archive_retention_days:      # days to keep archived request bodies, default 90

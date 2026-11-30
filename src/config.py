@@ -243,7 +243,8 @@ class AppConfig(BaseModel):
     intake_task_cpu: int = 1024
     intake_task_memory: int = 4096
     intake_min_tasks: int = Field(default=2, ge=1, le=20)
-    intake_max_tasks: int = Field(default=4, ge=1, le=20)
+    # Production ceiling; the service runs at intake_min_tasks and scales out on CPU.
+    intake_max_tasks: int = Field(default=15, ge=1, le=20)
     intake_archive_retention_days: int = Field(default=90, ge=1, le=3650)
 
     @property
@@ -489,7 +490,7 @@ class AppConfig(BaseModel):
                 node.try_get_context("intake_task_memory"), default=4096
             ),
             intake_min_tasks=_context_int(node.try_get_context("intake_min_tasks"), default=2),
-            intake_max_tasks=_context_int(node.try_get_context("intake_max_tasks"), default=4),
+            intake_max_tasks=_context_int(node.try_get_context("intake_max_tasks"), default=15),
             intake_archive_retention_days=_context_int(
                 node.try_get_context("intake_archive_retention_days"), default=90
             ),
