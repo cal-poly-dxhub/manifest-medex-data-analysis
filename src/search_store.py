@@ -467,6 +467,21 @@ def _safe_backend_error_type(value: object) -> str | None:
     return normalized if normalized in _ALLOWED_BACKEND_ERROR_TYPES else "other"
 
 
+def _json_body(payload: bytes) -> dict[str, Any]:
+    """Parse a response body; a non-JSON body (e.g. a plain-text 429) becomes {}.
+
+    The caller decides from the HTTP status, so a throttled request is reported as 429
+    instead of failing as an unexpected JSON decode error.
+    """
+    if not payload:
+        return {}
+    try:
+        parsed = json.loads(payload)
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        return {}
+    return parsed if isinstance(parsed, dict) else {}
+
+
 def _canonicalize_path(path: str) -> str:
     """Percent-encode a request path's query string into SigV4 canonical form.
 
@@ -535,8 +550,6 @@ class SignedOpenSearchTransport:
         )
         try:
             with urllib.request.urlopen(http_request, timeout=30) as response:  # noqa: S310
-                payload = response.read()
-                return response.status, json.loads(payload) if payload else {}
+                return response.status, _json_body(response.read())
         except urllib.error.HTTPError as error:
-            payload = error.read()
-            return error.code, json.loads(payload) if payload else {}
+            return error.code, _json_body(error.read())

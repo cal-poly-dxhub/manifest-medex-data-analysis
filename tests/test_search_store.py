@@ -560,3 +560,11 @@ def test_mapping_upgrade_failure_never_blocks_indexing(
     event = json.loads(caplog.records[-1].getMessage())
     assert event["event"] == "index_mapping_update_skipped"
     assert event["step"] == failing_step
+
+
+@pytest.mark.parametrize("body", [b"Too Many Requests", b"<html>throttled</html>", b"[1, 2]", b""])
+def test_non_json_backend_responses_keep_their_http_status(body: bytes) -> None:
+    from src.search_store import _json_body
+
+    assert _json_body(body) == {}
+    assert _json_body(b'{"errors": false}') == {"errors": False}
