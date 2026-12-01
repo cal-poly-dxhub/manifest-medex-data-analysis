@@ -153,34 +153,67 @@ def test_ccda_request_routes_to_ccda_lane() -> None:
     assert message.content == CCDA
 
 
-def test_raw_content_is_always_used_and_processed_is_ignored() -> None:
-    envelope = _envelope(
-        contents=[
-            {"processedLevel": "PROCESSED", "content": base64.b64encode(b"MSH|processed").decode()},
-            {"processedLevel": "RAW", "content": base64.b64encode(HL7).decode()},
-        ]
+PROCESSED = b"MSH|^~\\&|ENGINE|FAC|DQ|DQ|20261118093000||ADT^A08|MSG-1|P|2.5\rPID|1||12345^^^KHS\r"
+
+
+def _parse(contents: list[dict[str, str]]) -> server.AcceptedMessage:
+    return server.parse_request(
+        json.dumps(_envelope(contents=contents)).encode(),
+        settings=_settings(),
+        received_at=RECEIVED,
+        sender="rhapsody",
     )
-    message = server.parse_request(
-        json.dumps(envelope).encode(), settings=_settings(), received_at=RECEIVED, sender="rhapsody"
-    )
+
+
+def _entry(level: str, content: bytes) -> dict[str, str]:
+    return {"processedLevel": level, "content": base64.b64encode(content).decode()}
+
+
+def test_processed_content_is_preferred_over_raw() -> None:
+    message = _parse([_entry("RAW", HL7), _entry("PROCESSED", PROCESSED)])
+    assert message.content == PROCESSED
     assert message.content_index == 1
-    assert message.content == HL7
     assert message.envelope["selectedContentIndex"] == 1
+    assert message.envelope["selectedProcessedLevel"] == "PROCESSED"
+    # Same destination as a RAW message: the key does not depend on the level.
+    assert message.raw_key == "incoming/hl7/participant=ARR_CA_ARMC_H/2026/11/18/MSG-1.hl7"
+    # Content is never copied into the sidecar, whichever entry was chosen.
+    assert all("content" not in entry for entry in message.envelope["contents"])
 
 
-def test_request_without_raw_content_is_rejected() -> None:
-    envelope = _envelope(
-        contents=[{"processedLevel": "PROCESSED", "content": base64.b64encode(HL7).decode()}]
+def test_raw_content_is_used_when_there_is_no_processed_entry() -> None:
+    message = _parse([_entry("RAW", HL7)])
+    assert message.content == HL7
+    assert message.content_index == 0
+    assert message.envelope["selectedProcessedLevel"] == "RAW"
+
+
+def test_processed_only_request_is_accepted() -> None:
+    message = _parse([_entry("PROCESSED", PROCESSED)])
+    assert message.content == PROCESSED
+    assert message.envelope["selectedProcessedLevel"] == "PROCESSED"
+
+
+def test_first_processed_entry_wins() -> None:
+    second = PROCESSED.replace(b"MSG-1", b"MSG-2")
+    message = _parse(
+        [_entry("PROCESSED", PROCESSED), _entry("RAW", HL7), _entry("PROCESSED", second)]
     )
+    assert message.content == PROCESSED
+    assert message.content_index == 0
+
+
+def test_unchosen_entry_is_not_decoded() -> None:
+    # Only the chosen entry is decoded, so a bad RAW copy does not block a valid PROCESSED one.
+    message = _parse([{"processedLevel": "RAW", "content": "@@@"}, _entry("PROCESSED", PROCESSED)])
+    assert message.content == PROCESSED
+
+
+def test_invalid_chosen_content_is_still_rejected() -> None:
     with pytest.raises(IntakeError) as raised:
-        server.parse_request(
-            json.dumps(envelope).encode(),
-            settings=_settings(),
-            received_at=RECEIVED,
-            sender="rhapsody",
-        )
+        _parse([_entry("RAW", HL7), {"processedLevel": "PROCESSED", "content": "@@@"}])
     assert raised.value.status == HTTPStatus.BAD_REQUEST
-    assert "RAW" in raised.value.message
+    assert "base64" in raised.value.message
 
 
 def test_sidecar_and_metadata_record_the_authenticated_sender() -> None:

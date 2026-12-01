@@ -5,7 +5,7 @@ Prism (``POST /prism/ods/clinical-message``): an envelope of message metadata pl
 more base64-encoded HL7 v2 / CCDA ``contents``. For each request this service:
 
 1. authenticates the sender (``Authorization: ApiKey base64(id:secret)`` or ``Basic``);
-2. validates the envelope and decodes its RAW content (a PROCESSED entry is ignored);
+2. validates the envelope and decodes one content entry: PROCESSED if present, else RAW;
 3. archives the exact request body (gzip) in the private archive bucket;
 4. writes the envelope (without the content) as a KMS-encrypted sidecar under
    ``envelopes/...``, then the decoded message under ``incoming/...``. The message object
@@ -245,10 +245,11 @@ def _segment(value: str) -> str:
 
 
 def _choose_content(contents: object) -> tuple[int, dict[str, Any]]:
-    """Return the first RAW entry. PROCESSED entries are validated but never ingested.
+    """Return the entry to ingest: the first PROCESSED entry, else the first RAW entry.
 
-    The platform measures the quality of what the source system actually sent, so the
-    sender's processed (transformed) copy is deliberately not used.
+    Every entry must have a valid processedLevel, but only the chosen one is decoded and
+    ingested; the rest stay in the request archive. Either level goes through the same
+    pipeline.
     """
     if not isinstance(contents, list) or not contents:
         raise IntakeError(HTTPStatus.BAD_REQUEST, "contents must be a non-empty array")
@@ -262,9 +263,10 @@ def _choose_content(contents: object) -> tuple[int, dict[str, Any]]:
                 HTTPStatus.BAD_REQUEST, "contents[].processedLevel must be RAW or PROCESSED"
             )
         candidates.setdefault(level, (index, item))
-    if "RAW" not in candidates:
-        raise IntakeError(HTTPStatus.BAD_REQUEST, "contents must include a RAW entry")
-    return candidates["RAW"]
+    for preferred in ("PROCESSED", "RAW"):
+        if preferred in candidates:
+            return candidates[preferred]
+    raise IntakeError(HTTPStatus.BAD_REQUEST, "contents must include a RAW or PROCESSED entry")
 
 
 def _decode_content(item: dict[str, Any], max_bytes: int) -> bytes:
@@ -330,6 +332,7 @@ def parse_request(
         if isinstance(entry, dict)
     ]
     sidecar["selectedContentIndex"] = index
+    sidecar["selectedProcessedLevel"] = item["processedLevel"]
     sidecar["intakeReceivedAt"] = received_at.isoformat().replace("+00:00", "Z")
     sidecar["intakeSender"] = sender
     return AcceptedMessage(
